@@ -230,7 +230,7 @@ fn benchmark() {
             export_csv: Some(format!("runs/{}", csv).to_string()),
             export_markdown: Some(format!("runs/{}", md).to_string()),
             parameters: vec![("chain".to_string(), vec![chain.to_string()])],
-            setup: Some("cargo build --release --all-features".to_string()),
+            setup: Some("cargo build --release --features cli,gzip,zstd,bam,table".to_string()),
             // Deliberately does not remove the liftover BED: that is an input.
             cleanup: Some(format!(
                 "rm -rf output {} chains out.bed unmapped.bed",
@@ -294,12 +294,12 @@ fn prepare_liftover_bed(chain: &str) {
 /// Builds the release binaries the benchmark commands invoke.
 fn build_release() {
     let status = Command::new("cargo")
-        .args(["build", "--release", "--all-features"])
+        .args(["build", "--release", "--features", "cli,gzip,zstd,bam,table"])
         .status()
         .expect("Failed to run cargo build");
     assert!(
         status.success(),
-        "cargo build --release --all-features failed"
+        "cargo build --release failed"
     );
 }
 

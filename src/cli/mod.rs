@@ -7,16 +7,24 @@ pub mod bed;
 pub mod compare;
 pub mod convert;
 pub mod coverage;
+#[cfg(feature = "table")]
+pub mod depth;
 pub mod filter;
 pub mod liftover;
 pub mod merge;
 pub mod output;
+#[cfg(feature = "table")]
+pub mod query;
 pub mod score;
 pub mod sort;
 mod sort_core;
 pub mod split;
+#[cfg(feature = "sql")]
+pub mod sql;
 pub mod stats;
 pub mod swap;
+#[cfg(feature = "table")]
+mod table;
 
 use std::fmt;
 use std::io::{self, BufRead, Write};
@@ -73,22 +81,31 @@ enum Command {
     Bed(bed::BedArgs),
     #[command(about = "Compare exact mappings, coverage, ambiguity, and continuity")]
     Compare(compare::CompareArgs),
-    #[command(about = "Convert chain files to VCF, MAF, or BAM")]
+    #[command(about = "Convert chain files to VCF, MAF, BAM, or a table, and back")]
     Convert(convert::ConvertArgs),
     #[command(about = "Measure annotation feature coverage by aligned chain blocks")]
     Coverage(coverage::CoverageArgs),
+    #[cfg(feature = "table")]
+    #[command(about = "Count the species aligned to each base of the reference (from tables)")]
+    Depth(depth::DepthArgs),
     #[command(about = "Filter chain files")]
     Filter(filter::FilterArgs),
     #[command(about = "Map BED coordinates through a chain (reference/target -> query)")]
     Liftover(liftover::LiftoverArgs),
     #[command(about = "Merge chain files")]
     Merge(merge::MergeArgs),
+    #[cfg(feature = "table")]
+    #[command(about = "Look up regions in the chains of one or many species (from tables)")]
+    Query(query::QueryArgs),
     #[command(about = "Recompute chain scores from sequence (UCSC chainScore-compatible)")]
     Score(score::ScoreArgs),
     #[command(about = "Split chain files")]
     Split(split::SplitArgs),
     #[command(about = "Sort chain files")]
     Sort(sort::SortArgs),
+    #[cfg(feature = "sql")]
+    #[command(about = "Ask the tables of one or many species in SQL (DuckDB)")]
+    Sql(sql::SqlArgs),
     #[command(about = "Summarize alignment, gap, and continuity statistics")]
     Stats(stats::StatsArgs),
     #[command(about = "Swap the target and query sides of chains (UCSC chainSwap)")]
@@ -103,12 +120,18 @@ impl std::fmt::Display for Command {
             Command::Compare(_) => f.write_str("compare"),
             Command::Convert(_) => f.write_str("convert"),
             Command::Coverage(_) => f.write_str("coverage"),
+            #[cfg(feature = "table")]
+            Command::Depth(_) => f.write_str("depth"),
             Command::Filter(_) => f.write_str("filter"),
             Command::Liftover(_) => f.write_str("liftover"),
             Command::Merge(_) => f.write_str("merge"),
+            #[cfg(feature = "table")]
+            Command::Query(_) => f.write_str("query"),
             Command::Score(_) => f.write_str("score"),
             Command::Split(_) => f.write_str("split"),
             Command::Sort(_) => f.write_str("sort"),
+            #[cfg(feature = "sql")]
+            Command::Sql(_) => f.write_str("sql"),
             Command::Stats(_) => f.write_str("stats"),
             Command::Swap(_) => f.write_str("swap"),
         }
@@ -214,12 +237,18 @@ where
         Command::Compare(args) => compare::run(args, stdin, stdout, stderr),
         Command::Convert(args) => convert::run(args, stdin, stdout, stderr),
         Command::Coverage(args) => coverage::run(args, stdin, stdout, stderr),
+        #[cfg(feature = "table")]
+        Command::Depth(args) => depth::run(args, stdout),
         Command::Filter(args) => filter::run(args, stdin, stdout, stderr),
         Command::Liftover(args) => liftover::run(args, stdin, stdout, stderr),
         Command::Merge(args) => merge::run(args, stdin, stdout, stderr),
+        #[cfg(feature = "table")]
+        Command::Query(args) => query::run(args, stdout),
         Command::Score(args) => score::run(args, stdin, stdout, stderr),
         Command::Split(args) => split::run(args, stdin, stdout, stderr),
         Command::Sort(args) => sort::run(args, stdin, stdout, stderr),
+        #[cfg(feature = "sql")]
+        Command::Sql(args) => sql::run(args, stdin, stdout),
         Command::Stats(args) => stats::run(args, stdin, stdout, stderr),
         Command::Swap(args) => swap::run(args, stdin, stdout, stderr),
     };

@@ -5,6 +5,35 @@ All notable changes to **chaintools** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.16] - 2026-12-25
+
+### Added
+
+- **Chains as a table** — `convert --to table` writes a chain file as a Parquet
+  file that is sorted by place, and `convert --to chain` gives the same text back.
+  With `--species` the tables of many species make a store. For 38 sets of human
+  chains (6.5 GB of text) a store takes 1.83 GB, and as `.chain.gz` they take
+  1.99 GB. The format is described in the
+  [convert guide](../tools/convert.md#table).
+- **`query`** looks up regions or the places of a BED file in all species of a
+  store at once: aligned, in a gap or without a chain, and where in the query. As
+  a table, as a matrix of places and species, as blocks, or as whole chains.
+  203,064 exons in 38 sets take 5 seconds, one takes 0.04 seconds.
+- **`depth`** counts the species that are aligned to each base of the reference,
+  or their mean in windows, as a bedGraph. 7 seconds for all of human and 38 sets,
+  with less than 1 GB of memory.
+- **`sql`** asks a store in SQL, with DuckDB built in. Only with the feature `sql`,
+  which takes several minutes to build.
+- `table` feature, with `chaintools::table` for library users: `Writer`, `Table`,
+  `Store`, `Table::hits` and `Store::depth`.
+
+### Changed
+
+- **`--all-features` now also builds DuckDB**, for `sql`. The guides, the Docker
+  image and the tests name the features they need instead:
+  `cli,gzip,zstd,bam,table`.
+- `convert` needs `--reference` and `--query` only for VCF, MAF and BAM.
+
 ## [0.0.15] - 2026-12-25
 
 ### Added

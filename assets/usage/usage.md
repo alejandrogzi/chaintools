@@ -69,6 +69,42 @@ Available features are `cds`, `exon`, `intron`, and `utr`. Use the global
 `--threads` option to control parallel work. See the
 [coverage tool guide](../tools/coverage.md) for input semantics and output.
 
+### Chains of Many Species
+
+A store holds the chains of many species against one reference as tables, in which
+a region is found without reading the rest:
+
+```bash
+chaintools convert --to table --species mm39 -c hg38.mm39.all.chain.gz -o store
+chaintools convert --to table --species galGal6 -c hg38.galGal6.all.chain.gz -o store
+
+chaintools query --store store --region chr17:7,673,535-7,673,608
+chaintools query --store store --bed exons.bed --format matrix -o exons.tsv.gz
+chaintools depth --store store --window 100 -o depth.bedGraph.gz
+
+chaintools convert --to chain --species mm39 -c store -o mm39.chain.gz
+```
+
+The last command gives the chain file back. See the guides to
+[tables](../tools/convert.md#table), [query](../tools/query.md),
+[depth](../tools/depth.md) and [sql](../tools/sql.md).
+
+In the library, with the feature `table`:
+
+```rust,no_run
+use chaintools::table::{Place, Places, Store};
+
+let store = Store::open("store".as_ref(), None)?;
+let exon = Place { name: b"chr17".to_vec(), start: 7_673_534, end: 7_673_608 };
+for (species, table) in &store.species {
+    let found = table.hits(&Places::new([&exon]), false)?;
+    if let Some(best) = found.hits.first() {
+        println!("{species}: {} bases, chain {}", best.aligned, best.id);
+    }
+}
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
 ### Compressed Files
 
 Every command that writes text compresses it as the name of the output says:
@@ -321,5 +357,5 @@ cargo test
 Run tests with all features:
 
 ```bash
-cargo test --all-features
+cargo test --features cli,gzip,zstd,bam,table,index,write
 ```

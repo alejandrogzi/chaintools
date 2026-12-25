@@ -93,6 +93,7 @@
 //! - `index`: Random access indexing for chains
 //! - `parallel`: Multi-threaded parsing with rayon
 //! - `write`: Marker feature for writer-only dependents; writers are exported unconditionally
+//! - `table`: Chains as a table in Parquet files; needs a C compiler, for zstd
 //! - `sequence`: Sequence loading and scoring support
 //! - `default`: Enables `mmap`
 //!
@@ -110,6 +111,8 @@ pub mod model;
 pub mod parser;
 #[cfg(feature = "sequence")]
 pub mod seq;
+#[cfg(feature = "table")]
+pub mod table;
 
 pub use model::block::{AbsoluteBlock, Block, BlockSlice, absolute_to_dense_blocks};
 pub use model::chain::{Chain, Strand};
