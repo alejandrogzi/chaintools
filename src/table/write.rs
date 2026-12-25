@@ -1,0 +1,552 @@
+// Copyright (c) 2026 Alejandro Gonzales-Irribarren <alejandrxgzi@gmail.com>
+// Distributed under the terms of the Apache License, Version 2.0.
+
+//! Cuts chains into rows and writes them as a table.
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::fs::File;
+use std::ops::Range;
+use std::path::Path;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use parquet::basic::{Compression, Encoding, ZstdLevel};
+use parquet::column::writer::{ColumnCloseResult, ColumnWriterImpl};
+use parquet::data_type::{BoolType, ByteArray, ByteArrayType, DataType, Int32Type, Int64Type};
+use parquet::file::metadata::KeyValue;
+use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterPropertiesPtr};
+use parquet::file::writer::{SerializedFileWriter, SerializedPageWriter, TrackedWrite};
+use parquet::schema::parser::parse_message_type;
+use parquet::schema::types::{ColumnPath, SchemaDescPtr};
+use rayon::prelude::*;
+
+use super::{COMMENTS_KEY, SCHEMA, TILE_BITS, VERSION, VERSION_KEY, at, table_error, tile_of};
+use crate::{Block, ChainError, OwnedChainHeader, Strand};
+
+/// A row group ends after this many rows, blocks or tiles, whichever comes first. A
+/// question about one place reads one group of each species.
+const GROUP_ROWS: usize = 16_384;
+const GROUP_BLOCKS: usize = 262_144;
+const GROUP_TILES: usize = 128;
+
+/// The header of a chain, with numbers for its names.
+struct Head {
+    score: i64,
+    id: u64,
+    t_name: u32,
+    t_size: u32,
+    t_strand: Strand,
+    t_start: u32,
+    t_end: u32,
+    q_name: u32,
+    q_size: u32,
+    q_strand: Strand,
+    q_start: u32,
+    q_end: u32,
+}
+
+/// The part of a chain in one tile.
+#[derive(Clone, Copy)]
+struct Row {
+    head: u32,
+    tile: u32,
+    t_start: u32,
+    q_start: u32,
+    t_gap: u32,
+    q_gap: u32,
+    aligned: u32,
+    /// Its blocks in the lists of the part.
+    first: u32,
+    blocks: u32,
+    continues: bool,
+}
+
+/// Consecutive chains of a file, cut into rows.
+///
+/// Parts can be made on several threads; a [`Writer`] takes them in the order of
+/// the file.
+#[derive(Default)]
+pub struct Part {
+    names: Vec<Vec<u8>>,
+    numbers: HashMap<Vec<u8>, u32>,
+    heads: Vec<Head>,
+    rows: Vec<Row>,
+    size: Vec<i32>,
+    dt: Vec<i32>,
+    dq: Vec<i32>,
+    /// Comment lines, with the number of chains of this part before them.
+    comments: Vec<(usize, Vec<u8>)>,
+}
+
+impl Part {
+    /// Adds the next line of comment, without its newline.
+    pub fn comment(&mut self, line: &[u8]) {
+        self.comments.push((self.heads.len(), line.to_vec()));
+    }
+
+    /// Adds the next chain. Its blocks have to fill its span.
+    pub fn chain(&mut self, header: &OwnedChainHeader, blocks: &[Block]) -> Result<(), ChainError> {
+        let wrong = |msg: &'static str| ChainError::Format {
+            offset: header.offset,
+            msg: msg.into(),
+        };
+        if header.reference_end > header.reference_size || header.query_end > header.query_size {
+            return Err(wrong("chain extends past sequence size"));
+        }
+        if header.id > i64::MAX as u64 {
+            return Err(wrong("chain id is too large for a table"));
+        }
+        let Some(last) = blocks.len().checked_sub(1) else {
+            return Err(wrong("chain without any alignment blocks"));
+        };
+        // Wide enough for the sum of any gap and block with a position.
+        let (mut t, mut q) = (
+            u64::from(header.reference_start),
+            u64::from(header.query_start),
+        );
+        for (n, block) in blocks.iter().enumerate() {
+            t += u64::from(block.size);
+            q += u64::from(block.size);
+            if n < last {
+                t += u64::from(block.gap_reference);
+                q += u64::from(block.gap_query);
+            }
+        }
+        if t != u64::from(header.reference_end) || q != u64::from(header.query_end) {
+            return Err(wrong("chain blocks do not sum to the span of the header"));
+        }
+        if self.size.len() + blocks.len() + (header.reference_end >> TILE_BITS) as usize
+            > i32::MAX as usize
+        {
+            return Err(wrong("too many blocks in one part"));
+        }
+
+        let head = self.heads.len() as u32;
+        let (t_name, q_name) = (
+            self.number(&header.reference_name),
+            self.number(&header.query_name),
+        );
+        self.heads.push(Head {
+            score: header.score,
+            id: header.id,
+            t_name,
+            t_size: header.reference_size,
+            t_strand: header.reference_strand,
+            t_start: header.reference_start,
+            t_end: header.reference_end,
+            q_name,
+            q_size: header.query_size,
+            q_strand: header.query_strand,
+            q_start: header.query_start,
+            q_end: header.query_end,
+        });
+        self.cut(head, header.reference_start, header.query_start, blocks);
+        Ok(())
+    }
+
+    /// Cuts the blocks of a chain at the borders of the tiles.
+    fn cut(&mut self, head: u32, mut t: u32, mut q: u32, blocks: &[Block]) {
+        let mut row = Row {
+            head,
+            tile: tile_of(t),
+            t_start: t,
+            q_start: q,
+            t_gap: 0,
+            q_gap: 0,
+            aligned: 0,
+            first: self.size.len() as u32,
+            blocks: 0,
+            continues: false,
+        };
+        let (mut t_gap, mut q_gap) = (0, 0);
+        for (n, block) in blocks.iter().enumerate() {
+            let mut left = block.size;
+            loop {
+                let tile = tile_of(t);
+                while row.tile < tile {
+                    self.rows.push(row);
+                    // Without blocks, unless it is the tile of this one.
+                    row = Row {
+                        tile: row.tile + 1,
+                        t_start: t,
+                        q_start: q,
+                        t_gap,
+                        q_gap,
+                        aligned: 0,
+                        first: self.size.len() as u32,
+                        blocks: 0,
+                        continues: false,
+                        ..row
+                    };
+                }
+                let piece = left.min((((u64::from(tile) + 1) << TILE_BITS) - u64::from(t)) as u32);
+                self.size.push(piece as i32);
+                row.blocks += 1;
+                row.aligned += piece;
+                left -= piece;
+                t += piece;
+                q += piece;
+                if left == 0 {
+                    break;
+                }
+                self.dt.push(0);
+                self.dq.push(0);
+                row.continues = true;
+                (t_gap, q_gap) = (0, 0);
+            }
+            (t_gap, q_gap) = if n + 1 < blocks.len() {
+                (block.gap_reference, block.gap_query)
+            } else {
+                (0, 0)
+            };
+            self.dt.push(t_gap as i32);
+            self.dq.push(q_gap as i32);
+            t += t_gap;
+            q += q_gap;
+        }
+        self.rows.push(row);
+    }
+
+    /// The number of a name in this part.
+    fn number(&mut self, name: &[u8]) -> u32 {
+        // Chains next to each other mostly have the same.
+        if let Some(head) = self.heads.last() {
+            for number in [head.t_name, head.q_name] {
+                if self.names[number as usize] == name {
+                    return number;
+                }
+            }
+        }
+        if let Some(&number) = self.numbers.get(name) {
+            return number;
+        }
+        let number = self.names.len() as u32;
+        self.names.push(name.to_vec());
+        self.numbers.insert(name.to_vec(), number);
+        number
+    }
+}
+
+/// Where a row is, in the order of the table.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Key {
+    /// Place of the reference name among all names.
+    name: u32,
+    tile: u32,
+    t_start: u32,
+    chain: u32,
+    part: u32,
+    row: u32,
+}
+
+/// Collects the chains of one species and writes them as a table.
+#[derive(Default)]
+pub struct Writer {
+    parts: Vec<Part>,
+}
+
+impl Writer {
+    /// Adds the next chains of the file.
+    pub fn add(&mut self, part: Part) {
+        self.parts.push(part);
+    }
+
+    /// Writes all chains to `path` and returns the numbers of chains and rows.
+    ///
+    /// The file gets its name when it is complete, so no reader ever sees a part
+    /// of it, and one that was there before stays whole until then.
+    pub fn finish(self, path: &Path) -> Result<(u64, u64), ChainError> {
+        let mut part_path = path.as_os_str().to_owned();
+        part_path.push(".part");
+        let part_path = Path::new(&part_path);
+        let done = File::create(part_path)
+            .map_err(ChainError::from)
+            .and_then(|file| self.write(file, path))
+            .and_then(|counts| {
+                std::fs::rename(part_path, path)?;
+                Ok(counts)
+            });
+        if done.is_err() {
+            let _ = std::fs::remove_file(part_path);
+        }
+        done
+    }
+
+    fn write(&self, file: File, path: &Path) -> Result<(u64, u64), ChainError> {
+        let error = at(path);
+        // All names in order, and the place of those of every part among them.
+        let mut names: Vec<&[u8]> = self
+            .parts
+            .iter()
+            .flat_map(|part| part.names.iter().map(Vec::as_slice))
+            .collect();
+        names.par_sort_unstable();
+        names.dedup();
+        if let Some(name) = names.iter().find(|name| std::str::from_utf8(name).is_err()) {
+            let name = String::from_utf8_lossy(name);
+            return Err(table_error(path, format!("the name {name:?} is no UTF-8")));
+        }
+        let places: Vec<Vec<u32>> = self
+            .parts
+            .par_iter()
+            .map(|part| {
+                let place = |name: &Vec<u8>| names.binary_search(&name.as_slice());
+                let names = part.names.iter();
+                names
+                    .map(|name| place(name).expect("all are there") as u32)
+                    .collect()
+            })
+            .collect();
+
+        let mut comments = String::new();
+        let mut firsts = Vec::with_capacity(self.parts.len());
+        let mut chains = 0usize;
+        for part in &self.parts {
+            for (before, line) in &part.comments {
+                let Ok(line) = std::str::from_utf8(line) else {
+                    return Err(table_error(path, "a comment line is no UTF-8"));
+                };
+                let _ = writeln!(comments, "{}\t{line}", chains + before);
+            }
+            firsts.push(chains as u32);
+            chains += part.heads.len();
+        }
+        if chains > u32::MAX as usize {
+            return Err(table_error(path, "too many chains for one table"));
+        }
+
+        let mut keys: Vec<Key> = (0..self.parts.len())
+            .into_par_iter()
+            .flat_map_iter(|n| {
+                let (part, places, first) = (&self.parts[n], &places[n], firsts[n]);
+                part.rows.iter().enumerate().map(move |(row, at)| Key {
+                    name: places[part.heads[at.head as usize].t_name as usize],
+                    tile: at.tile,
+                    t_start: at.t_start,
+                    chain: first + at.head,
+                    part: n as u32,
+                    row: row as u32,
+                })
+            })
+            .collect();
+        keys.par_sort_unstable();
+
+        let schema = Arc::new(parse_message_type(SCHEMA).map_err(&error)?);
+        let properties = properties().map_err(&error)?;
+        let mut writer =
+            SerializedFileWriter::new(file, schema, properties.clone()).map_err(&error)?;
+        writer.append_key_value_metadata(KeyValue::new(VERSION_KEY.into(), VERSION.to_owned()));
+        if !comments.is_empty() {
+            writer.append_key_value_metadata(KeyValue::new(COMMENTS_KEY.into(), comments));
+        }
+        let columns = writer.schema_descr().clone();
+        let columns = SchemaDescPtr::new(columns);
+        let groups = self.groups(&keys);
+        for some in groups.chunks(2 * rayon::current_num_threads()) {
+            let encoded: Result<Vec<_>, ChainError> = some
+                .par_iter()
+                .map(|group| self.encode(&keys[group.clone()], &names, &columns, &properties, path))
+                .collect();
+            for group in encoded? {
+                let mut out = writer.next_row_group().map_err(&error)?;
+                for (bytes, close) in group {
+                    out.append_column(&bytes, close).map_err(&error)?;
+                }
+                out.close().map_err(&error)?;
+            }
+        }
+        writer.close().map_err(&error)?;
+        Ok((chains as u64, keys.len() as u64))
+    }
+
+    /// Divides the rows into groups.
+    fn groups(&self, keys: &[Key]) -> Vec<Range<usize>> {
+        let mut groups = Vec::new();
+        let (mut first, mut blocks, mut tiles) = (0, 0, 0);
+        for (n, key) in keys.iter().enumerate() {
+            let these = self.parts[key.part as usize].rows[key.row as usize].blocks as usize;
+            let next = n > 0 && (keys[n - 1].name, keys[n - 1].tile) != (key.name, key.tile);
+            tiles += usize::from(next);
+            if n - first == GROUP_ROWS
+                || n > first && blocks + these > GROUP_BLOCKS
+                || tiles == GROUP_TILES
+            {
+                groups.push(first..n);
+                (first, blocks, tiles) = (n, 0, 0);
+            }
+            blocks += these;
+        }
+        if first < keys.len() {
+            groups.push(first..keys.len());
+        }
+        groups
+    }
+
+    /// The columns of one group of rows, encoded.
+    fn encode(
+        &self,
+        keys: &[Key],
+        names: &[&[u8]],
+        columns: &SchemaDescPtr,
+        properties: &WriterPropertiesPtr,
+        path: &Path,
+    ) -> Result<Vec<(Bytes, ColumnCloseResult)>, ChainError> {
+        let rows: Vec<(&Part, &Row, &Head)> = keys
+            .iter()
+            .map(|key| {
+                let part = &self.parts[key.part as usize];
+                let row = &part.rows[key.row as usize];
+                (part, row, &part.heads[row.head as usize])
+            })
+            .collect();
+        let mut encoder = Encoder {
+            columns,
+            properties,
+            done: Vec::with_capacity(columns.num_columns()),
+        };
+        let long = |value: &dyn Fn(&Row, &Head) -> u32| -> Vec<i64> {
+            rows.iter()
+                .map(|(_, row, head)| i64::from(value(row, head)))
+                .collect()
+        };
+        // Names and strands: a value is one of few, so equal ones share memory.
+        let text = |of: &dyn Fn(&Part, &Head) -> ByteArray| -> Vec<ByteArray> {
+            rows.iter().map(|(part, _, head)| of(part, head)).collect()
+        };
+        let strand = |strand| match strand {
+            Strand::Plus => ByteArray::from(Bytes::from_static(b"+")),
+            Strand::Minus => ByteArray::from(Bytes::from_static(b"-")),
+        };
+        let mut shared: HashMap<*const u8, ByteArray> = HashMap::new();
+        let mut name = |name: &[u8]| {
+            let of = || ByteArray::from(name.to_vec());
+            shared.entry(name.as_ptr()).or_insert_with(of).clone()
+        };
+        let q_names: Vec<ByteArray> = rows
+            .iter()
+            .map(|(part, _, head)| name(&part.names[head.q_name as usize]))
+            .collect();
+        let t_names: Vec<ByteArray> = keys
+            .iter()
+            .map(|key| name(names[key.name as usize]))
+            .collect();
+
+        let chain: Vec<i64> = keys.iter().map(|key| i64::from(key.chain)).collect();
+        let tile: Vec<i32> = keys.iter().map(|key| key.tile as i32).collect();
+        let aligned: Vec<i32> = rows.iter().map(|(_, row, _)| row.aligned as i32).collect();
+        let continues: Vec<bool> = rows.iter().map(|(_, row, _)| row.continues).collect();
+        let id: Vec<i64> = rows.iter().map(|(.., head)| head.id as i64).collect();
+        let score: Vec<i64> = rows.iter().map(|(.., head)| head.score).collect();
+
+        let mut encode = || {
+            encoder.flat::<ByteArrayType>(&t_names)?;
+            encoder.flat::<Int32Type>(&tile)?;
+            encoder.flat::<Int64Type>(&chain)?;
+            encoder.flat::<Int64Type>(&long(&|row, _| row.t_start))?;
+            encoder.flat::<Int64Type>(&long(&|row, _| row.q_start))?;
+            encoder.flat::<Int64Type>(&long(&|row, _| row.t_gap))?;
+            encoder.flat::<Int64Type>(&long(&|row, _| row.q_gap))?;
+            encoder.flat::<Int32Type>(&aligned)?;
+            encoder.flat::<BoolType>(&continues)?;
+            encoder.flat::<Int64Type>(&id)?;
+            encoder.flat::<Int64Type>(&score)?;
+            encoder.flat::<Int64Type>(&long(&|_, head| head.t_size))?;
+            encoder.flat::<ByteArrayType>(&text(&|_, head| strand(head.t_strand)))?;
+            encoder.flat::<Int64Type>(&long(&|_, head| head.t_start))?;
+            encoder.flat::<Int64Type>(&long(&|_, head| head.t_end))?;
+            encoder.flat::<ByteArrayType>(&q_names)?;
+            encoder.flat::<Int64Type>(&long(&|_, head| head.q_size))?;
+            encoder.flat::<ByteArrayType>(&text(&|_, head| strand(head.q_strand)))?;
+            encoder.flat::<Int64Type>(&long(&|_, head| head.q_start))?;
+            encoder.flat::<Int64Type>(&long(&|_, head| head.q_end))?;
+
+            // An empty list is one entry of level 0, without a value.
+            let (mut defined, mut repeated) = (Vec::new(), Vec::new());
+            for (_, row, _) in &rows {
+                defined.push(i16::from(row.blocks > 0));
+                repeated.push(0);
+                for _ in 1..row.blocks {
+                    defined.push(1);
+                    repeated.push(1);
+                }
+            }
+            let lists: [fn(&Part) -> &Vec<i32>; 3] =
+                [|part| &part.size, |part| &part.dt, |part| &part.dq];
+            let mut values = Vec::with_capacity(defined.len());
+            for list in lists {
+                values.clear();
+                for (part, row, _) in &rows {
+                    let first = row.first as usize;
+                    values.extend_from_slice(&list(part)[first..first + row.blocks as usize]);
+                }
+                encoder.column::<Int32Type>(&values, Some(&defined), Some(&repeated))?;
+            }
+            Ok(())
+        };
+        encode().map_err(at(path))?;
+        Ok(encoder.done)
+    }
+}
+
+/// Encodes one column after the other.
+struct Encoder<'a> {
+    columns: &'a SchemaDescPtr,
+    properties: &'a WriterPropertiesPtr,
+    done: Vec<(Bytes, ColumnCloseResult)>,
+}
+
+impl Encoder<'_> {
+    fn flat<T: DataType>(&mut self, values: &[T::T]) -> parquet::errors::Result<()> {
+        self.column::<T>(values, None, None)
+    }
+
+    fn column<T: DataType>(
+        &mut self,
+        values: &[T::T],
+        defined: Option<&[i16]>,
+        repeated: Option<&[i16]>,
+    ) -> parquet::errors::Result<()> {
+        let mut sink = TrackedWrite::new(Vec::new());
+        let mut writer = ColumnWriterImpl::<T>::new(
+            self.columns.column(self.done.len()),
+            self.properties.clone(),
+            Box::new(SerializedPageWriter::new(&mut sink)),
+        );
+        writer.write_batch(values, defined, repeated)?;
+        let close = writer.close()?;
+        self.done.push((sink.into_inner()?.into(), close));
+        Ok(())
+    }
+}
+
+/// How the columns are encoded.
+///
+/// Numbers are split into their first, second, ... bytes before zstd: the high
+/// bytes are nearly all zero, and this is smaller than a dictionary and faster.
+fn properties() -> parquet::errors::Result<WriterPropertiesPtr> {
+    let mut properties = WriterProperties::builder()
+        .set_compression(Compression::ZSTD(ZstdLevel::try_new(3)?))
+        .set_created_by(format!("chaintools {}", env!("CARGO_PKG_VERSION")))
+        .set_statistics_enabled(EnabledStatistics::Chunk)
+        .set_statistics_truncate_length(None)
+        .set_offset_index_disabled(true)
+        .set_max_row_group_row_count(None)
+        .set_dictionary_enabled(false)
+        .set_encoding(Encoding::BYTE_STREAM_SPLIT)
+        .set_column_encoding("continues".into(), Encoding::PLAIN);
+    for name in ["tile", "t_start"] {
+        properties = properties.set_column_encoding(name.into(), Encoding::DELTA_BINARY_PACKED);
+    }
+    for name in ["t_name", "t_strand", "q_name", "q_strand"] {
+        properties = properties
+            .set_column_encoding(name.into(), Encoding::PLAIN)
+            .set_column_dictionary_enabled(name.into(), true);
+    }
+    for name in ["size", "dt", "dq"] {
+        let path = [name, "list", "element"].map(str::to_owned).to_vec();
+        properties = properties
+            .set_column_statistics_enabled(ColumnPath::new(path), EnabledStatistics::None);
+    }
+    Ok(Arc::new(properties.build()))
+}

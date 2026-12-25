@@ -60,7 +60,7 @@ Gzip, BGZF and zstd chains and annotations are recognised by their content when
 chaintools is built with the `gzip` and `zstd` features. An annotation that is
 compressed or comes from a pipe is unpacked into the folder for temporary files
 (`TMPDIR`) first.
-`cargo install --all-features chaintools` enables them.
+`cargo install chaintools --features cli,gzip,zstd,bam,table` enables them.
 
 ## Annotation semantics
 

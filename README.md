@@ -10,8 +10,8 @@
   </span>
 
   <p align="center">
-    <a href="https://img.shields.io/badge/version-0.0.15-green" target="_blank">
-      <img alt="Version Badge" src="https://img.shields.io/badge/version-0.0.15-green">
+    <a href="https://img.shields.io/badge/version-0.0.16-green" target="_blank">
+      <img alt="Version Badge" src="https://img.shields.io/badge/version-0.0.16-green">
     </a>
     <a href="https://crates.io/crates/chaintools" target="_blank">
       <img alt="Crates.io Version" src="https://img.shields.io/crates/v/chaintools">
@@ -29,7 +29,7 @@
         <span>work with .chain files in Rust</span>
         <br>
         <br>
-        <a href="https://docs.rs/chaintools/0.0.15/chaintools/">docs</a> .
+        <a href="https://docs.rs/chaintools/0.0.16/chaintools/">docs</a> .
         <a href="https://github.com/alejandrogzi/chaintools/tree/master/assets/usage/usage.md">usage</a> .
         <a href="https://github.com/alejandrogzi/chaintools/tree/master/assets/tools">tools</a> .
         <a href="https://genome.ucsc.edu/goldenpath/help/chain.html">chains</a> 
@@ -42,8 +42,10 @@
 ## Installation
 ### Binary
 ```bash
-cargo install --all-features chaintools
+cargo install chaintools --features cli,gzip,zstd,bam,table
 ```
+
+With `sql` added to the features, `chaintools sql` asks tables of chains in SQL. This builds [DuckDB](https://duckdb.org), which takes several minutes and a C++ compiler, so `--all-features` does too.
 
 ### Docker
 ```bash
@@ -60,10 +62,10 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-chaintools = { version = "0.0.15", features = ["mmap", "gzip", "zstd", "parallel"] }
+chaintools = { version = "0.0.16", features = ["mmap", "gzip", "zstd", "parallel"] }
 ```
 
-The features `gzip` and `zstd` build C libraries (libdeflate, zstd) and need a C compiler.
+The features `gzip`, `zstd` and `table` build C libraries (libdeflate, zstd) and need a C compiler.
 
 ## Benchmarks
 

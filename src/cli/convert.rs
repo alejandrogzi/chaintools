@@ -2,7 +2,7 @@
 // Distributed under the terms of the Apache License, Version 2.0.
 
 use std::io::{BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use chaintools::seq::revcomp::reverse_complement_in_place;
 use chaintools::seq::sequence::{SequenceCache, SequenceResolver};
@@ -14,13 +14,15 @@ use super::output::{CompressArgs, Encoding, Method, open_chains};
 
 /// Command-line arguments for the convert subcommand.
 ///
-/// Converts chain alignments into a sequence-aware format. A chain records
-/// alignment geometry but no bases, so both genomes are required.
+/// Converts chain alignments into a sequence-aware format, or into a table and
+/// back. A chain records alignment geometry but no bases, so both genomes are
+/// required for the formats with sequence.
 ///
 /// # Examples
 ///
 /// ```bash
 /// chaintools convert --to vcf -r reference.2bit -q query.2bit -c input.chain -o out.vcf
+/// chaintools convert --to table --species mm39 -c hg38.mm39.all.chain.gz -o store
 /// ```
 #[derive(Debug, Args)]
 pub struct ConvertArgs {
@@ -30,42 +32,51 @@ pub struct ConvertArgs {
         value_enum,
         help = "Output format. The generic --output option carries the result."
     )]
-    to: ConvertTarget,
+    pub(super) to: ConvertTarget,
 
     #[arg(
         short = 'r',
         long = "reference",
         value_name = "PATH",
-        help = "Path to the reference (target) sequence file (.2bit, .fa, .fasta, .fna, and gzip variants)."
+        required_if_eq_any([("to", "vcf"), ("to", "maf"), ("to", "bam")]),
+        help = "Path to the reference (target) sequence file (.2bit, .fa, .fasta, .fna, and gzip variants). For vcf, maf and bam."
     )]
-    reference: PathBuf,
+    reference: Option<PathBuf>,
 
     #[arg(
         short = 'q',
         long = "query",
         value_name = "PATH",
-        help = "Path to the query sequence file (.2bit, .fa, .fasta, .fna, and gzip variants)."
+        required_if_eq_any([("to", "vcf"), ("to", "maf"), ("to", "bam")]),
+        help = "Path to the query sequence file (.2bit, .fa, .fasta, .fna, and gzip variants). For vcf, maf and bam."
     )]
-    query: PathBuf,
+    query: Option<PathBuf>,
 
     #[arg(
         short = 'c',
         long = "chain",
         value_name = "PATH",
-        help = "Path to the input .chain file. If not provided, chain data is read from standard input."
+        help = "Path to the input .chain file, or for `--to chain` to the table or store. If not provided, chain data is read from standard input."
     )]
-    chain: Option<PathBuf>,
+    pub(super) chain: Option<PathBuf>,
 
     #[arg(
         short = 'o',
         long = "output",
         value_name = "PATH",
-        help = "Path for the converted output. If not provided, output is written to standard output."
+        help = "Path for the converted output. If not provided, output is written to standard output. For `--to table` a .parquet file, or with --species the folder of a store."
     )]
-    output: Option<PathBuf>,
+    pub(super) output: Option<PathBuf>,
+
+    #[arg(
+        long = "species",
+        value_name = "NAME",
+        help = "For `--to table`: add the chains to a store under this name. For `--to chain`: the species of the store to take."
+    )]
+    pub(super) species: Option<String>,
 
     #[command(flatten)]
-    compression: CompressArgs,
+    pub(super) compression: CompressArgs,
 }
 
 /// Conversion targets supported by `chaintools convert`.
@@ -74,6 +85,10 @@ pub enum ConvertTarget {
     Vcf,
     Maf,
     Bam,
+    /// A table in a Parquet file, for `query`, `depth` and other programs
+    Table,
+    /// The chain file again, from a table
+    Chain,
 }
 
 impl std::fmt::Display for ConvertTarget {
@@ -82,6 +97,8 @@ impl std::fmt::Display for ConvertTarget {
             ConvertTarget::Vcf => f.write_str("vcf"),
             ConvertTarget::Maf => f.write_str("maf"),
             ConvertTarget::Bam => f.write_str("bam"),
+            ConvertTarget::Table => f.write_str("table"),
+            ConvertTarget::Chain => f.write_str("chain"),
         }
     }
 }
@@ -110,8 +127,31 @@ where
     E: Write,
 {
     let encoding = output_encoding(&args)?;
+    let (reference, query) = match (args.to, &args.reference, &args.query) {
+        (ConvertTarget::Table | ConvertTarget::Chain, None, None) => {
+            return run_table(&args, encoding, stdin, stdout);
+        }
+        (ConvertTarget::Table | ConvertTarget::Chain, ..) => {
+            return Err(CliError::Message(format!(
+                "--reference and --query are not for --to {}: a table has no bases",
+                args.to
+            )));
+        }
+        (_, Some(reference), Some(query)) => (reference, query),
+        _ => {
+            return Err(CliError::Message(format!(
+                "--to {} needs --reference and --query",
+                args.to
+            )));
+        }
+    };
+    if args.species.is_some() {
+        return Err(CliError::Message(
+            "--species is only for --to table and --to chain".to_owned(),
+        ));
+    }
     super::ensure_inputs_exist(
-        &[("reference", &args.reference), ("query", &args.query)],
+        &[("reference", reference), ("query", query)],
         &[("input chain", args.chain.as_deref())],
     )?;
     if let Some(output) = &args.output {
@@ -129,19 +169,31 @@ where
     log::info!(
         "convert: to={}, reference={}, query={}, input={input_desc}, output={output_desc}",
         args.to,
-        args.reference.display(),
-        args.query.display()
+        reference.display(),
+        query.display()
     );
 
     encoding.write_to(args.output.as_deref(), stdout, |mut out| {
-        run_to_writer(&args, stdin, &mut out)
+        run_to_writer(&args, (reference, query), stdin, &mut out)
     })
 }
 
-/// How the output is to be written. BAM is compressed by its own writer, so the
-/// name of a BAM file changes nothing and the options for text are errors.
+#[cfg(feature = "table")]
+use super::table::run as run_table;
+
+#[cfg(not(feature = "table"))]
+fn run_table<R, W>(args: &ConvertArgs, _: Encoding, _: &mut R, _: &mut W) -> Result<(), CliError> {
+    Err(CliError::Message(format!(
+        "--to {} requires chaintools to be built with the `table` feature",
+        args.to
+    )))
+}
+
+/// How the output is to be written. BAM and tables are compressed by their own
+/// writers, so the name of the file changes nothing and the options for text are
+/// errors.
 fn output_encoding(args: &ConvertArgs) -> Result<Encoding, CliError> {
-    if args.to != ConvertTarget::Bam {
+    if !matches!(args.to, ConvertTarget::Bam | ConvertTarget::Table) {
         return args.compression.encoding(args.output.as_deref());
     }
     let option = match args.compression {
@@ -157,18 +209,29 @@ fn output_encoding(args: &ConvertArgs) -> Result<Encoding, CliError> {
         _ => return CompressArgs::default().encoding(None),
     };
     Err(CliError::Message(format!(
-        "{option} is not supported with --to bam: BAM output is already block-compressed"
+        "{option} is not supported with --to {}: {} is already block-compressed",
+        args.to,
+        if args.to == ConvertTarget::Bam {
+            "BAM output"
+        } else {
+            "a table"
+        }
     )))
 }
 
-fn run_to_writer<R, W>(args: &ConvertArgs, stdin: &mut R, writer: &mut W) -> Result<(), CliError>
+fn run_to_writer<R, W>(
+    args: &ConvertArgs,
+    (reference, query): (&Path, &Path),
+    stdin: &mut R,
+    writer: &mut W,
+) -> Result<(), CliError>
 where
     R: BufRead,
     W: Write,
 {
     let sequences = Sequences {
-        reference: SequenceResolver::new(&args.reference)?,
-        query: SequenceResolver::new(&args.query)?,
+        reference: SequenceResolver::new(reference)?,
+        query: SequenceResolver::new(query)?,
         cache: SequenceCache::default(),
     };
 
@@ -176,6 +239,7 @@ where
         ConvertTarget::Vcf => convert_vcf(args, stdin, writer, sequences),
         ConvertTarget::Maf => convert_maf(args, stdin, writer, sequences),
         ConvertTarget::Bam => convert_bam(args, stdin, writer, sequences),
+        ConvertTarget::Table | ConvertTarget::Chain => unreachable!("they need no sequences"),
     }
 }
 
@@ -1064,8 +1128,9 @@ mod tests {
         run(
             ConvertArgs {
                 to,
-                reference: genomes.reference.clone(),
-                query: genomes.query.clone(),
+                reference: Some(genomes.reference.clone()),
+                query: Some(genomes.query.clone()),
+                species: None,
                 chain: None,
                 output: None,
                 compression: CompressArgs::default(),
@@ -1631,8 +1696,9 @@ mod tests {
         let err = run(
             ConvertArgs {
                 to: ConvertTarget::Bam,
-                reference: genomes.reference.clone(),
-                query: genomes.query.clone(),
+                reference: Some(genomes.reference.clone()),
+                query: Some(genomes.query.clone()),
+                species: None,
                 chain: None,
                 output: None,
                 compression: CompressArgs::default(),
@@ -1654,8 +1720,9 @@ mod tests {
         let err = run(
             ConvertArgs {
                 to: ConvertTarget::Bam,
-                reference: genomes.reference.clone(),
-                query: genomes.query.clone(),
+                reference: Some(genomes.reference.clone()),
+                query: Some(genomes.query.clone()),
+                species: None,
                 chain: None,
                 output: None,
                 compression: CompressArgs {
@@ -1683,8 +1750,9 @@ mod tests {
         let err = run(
             ConvertArgs {
                 to: ConvertTarget::Vcf,
-                reference: genomes.reference.clone(),
-                query: genomes.query.clone(),
+                reference: Some(genomes.reference.clone()),
+                query: Some(genomes.query.clone()),
+                species: None,
                 chain: None,
                 output: None,
                 compression: CompressArgs::default(),
@@ -1706,8 +1774,9 @@ mod tests {
         let err = run(
             ConvertArgs {
                 to: ConvertTarget::Vcf,
-                reference: genomes.reference.clone(),
-                query: genomes.query.clone(),
+                reference: Some(genomes.reference.clone()),
+                query: Some(genomes.query.clone()),
+                species: None,
                 chain: None,
                 output: None,
                 compression: CompressArgs::default(),
@@ -1729,8 +1798,9 @@ mod tests {
         let err = run(
             ConvertArgs {
                 to: ConvertTarget::Vcf,
-                reference: genomes.reference.clone(),
-                query: genomes.query.clone(),
+                reference: Some(genomes.reference.clone()),
+                query: Some(genomes.query.clone()),
+                species: None,
                 chain: None,
                 output: None,
                 compression: CompressArgs::default(),
@@ -1755,8 +1825,9 @@ mod tests {
         let err = run(
             ConvertArgs {
                 to: ConvertTarget::Vcf,
-                reference: genomes.reference.clone(),
-                query: genomes.query.clone(),
+                reference: Some(genomes.reference.clone()),
+                query: Some(genomes.query.clone()),
+                species: None,
                 chain: Some(chain_path.clone()),
                 output: Some(chain_path),
                 compression: CompressArgs::default(),
@@ -1785,8 +1856,9 @@ mod tests {
         run(
             ConvertArgs {
                 to: ConvertTarget::Vcf,
-                reference: genomes.reference.clone(),
-                query: genomes.query.clone(),
+                reference: Some(genomes.reference.clone()),
+                query: Some(genomes.query.clone()),
+                species: None,
                 chain: Some(chain_path),
                 output: Some(output_path.clone()),
                 compression: CompressArgs::default(),

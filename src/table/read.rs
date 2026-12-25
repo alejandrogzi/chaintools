@@ -1,0 +1,660 @@
+// Copyright (c) 2026 Alejandro Gonzales-Irribarren <alejandrxgzi@gmail.com>
+// Distributed under the terms of the Apache License, Version 2.0.
+
+//! Reads tables, only the columns and rows that are asked for.
+
+use std::fs::File;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use bytes::{Buf, Bytes};
+use parquet::column::reader::ColumnReaderImpl;
+use parquet::data_type::{ByteArray, ByteArrayType, DataType, Int32Type, Int64Type};
+use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader, RowGroupMetaData};
+use parquet::file::reader::{ChunkReader, Length};
+use parquet::file::serialized_reader::SerializedPageReader;
+use parquet::file::statistics::Statistics;
+use rayon::prelude::*;
+
+use super::{COMMENTS_KEY, Place, VERSION, VERSION_KEY, at, table_error, tile_of};
+use crate::{Block, ChainError, OwnedChain, Strand};
+
+/// The columns of a table, in their order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Column {
+    TName,
+    Tile,
+    Chain,
+    TStart,
+    QStart,
+    TGap,
+    QGap,
+    Aligned,
+    Continues,
+    Id,
+    Score,
+    TSize,
+    TStrand,
+    ChainTStart,
+    ChainTEnd,
+    QName,
+    QSize,
+    QStrand,
+    ChainQStart,
+    ChainQEnd,
+    Size,
+    Dt,
+    Dq,
+}
+
+/// Names of the columns, to see that a file has them.
+const NAMES: [&str; 23] = [
+    "t_name",
+    "tile",
+    "chain",
+    "t_start",
+    "q_start",
+    "t_gap",
+    "q_gap",
+    "aligned",
+    "continues",
+    "id",
+    "score",
+    "t_size",
+    "t_strand",
+    "chain_t_start",
+    "chain_t_end",
+    "q_name",
+    "q_size",
+    "q_strand",
+    "chain_q_start",
+    "chain_q_end",
+    "size",
+    "dt",
+    "dq",
+];
+
+/// The chains of one species.
+pub struct Table {
+    path: PathBuf,
+    file: File,
+    metadata: ParquetMetaData,
+}
+
+/// The blocks of some rows.
+#[derive(Default)]
+pub struct Lists {
+    /// Where the blocks of each row end; those of the first begin at 0.
+    ends: Vec<u32>,
+    size: Vec<i32>,
+    dt: Vec<i32>,
+    dq: Vec<i32>,
+}
+
+impl Lists {
+    /// The blocks of a row: size, and the gaps behind it on the reference and the
+    /// query.
+    #[inline]
+    pub fn row(&self, row: usize) -> impl ExactSizeIterator<Item = Block> + '_ {
+        let first = if row == 0 { 0 } else { self.ends[row - 1] };
+        let blocks = first as usize..self.ends[row] as usize;
+        self.size[blocks.clone()]
+            .iter()
+            .zip(&self.dt[blocks.clone()])
+            .zip(&self.dq[blocks])
+            .map(|((&size, &dt), &dq)| Block {
+                size: size as u32,
+                gap_reference: dt as u32,
+                gap_query: dq as u32,
+            })
+    }
+
+    /// The number of rows.
+    pub fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    /// Whether there are no rows.
+    pub fn is_empty(&self) -> bool {
+        self.ends.is_empty()
+    }
+}
+
+impl Table {
+    /// Opens a table and reads what is in it, not yet the rows.
+    pub fn open(path: &Path) -> Result<Self, ChainError> {
+        let error = at(path);
+        let file = File::open(path).map_err(|error| table_error(path, error))?;
+        let metadata = ParquetMetaDataReader::new()
+            .parse_and_finish(&Whole(&file))
+            .map_err(&error)?;
+        let table = Table {
+            path: path.to_owned(),
+            file,
+            metadata,
+        };
+        match table.value(VERSION_KEY) {
+            Some(VERSION) => {}
+            Some(other) => {
+                let reason = format!("version {other} of the format, this program reads {VERSION}");
+                return Err(table_error(path, reason));
+            }
+            None => return Err(table_error(path, "not written by chaintools")),
+        }
+        let columns = table.metadata.file_metadata().schema_descr();
+        let same = columns.num_columns() == NAMES.len()
+            && (0..NAMES.len()).all(|n| columns.column(n).path().parts()[0] == NAMES[n]);
+        if !same {
+            return Err(table_error(path, "its columns are not those of a table"));
+        }
+        Ok(table)
+    }
+
+    /// The file.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn value(&self, key: &str) -> Option<&str> {
+        let pairs = self.metadata.file_metadata().key_value_metadata()?;
+        pairs.iter().find(|pair| pair.key == key)?.value.as_deref()
+    }
+
+    /// The comment lines of the chain file, with the number of chains before each.
+    pub fn comments(&self) -> Vec<(u64, &str)> {
+        let lines = self.value(COMMENTS_KEY).unwrap_or_default().lines();
+        lines
+            .filter_map(|line| line.split_once('\t'))
+            .filter_map(|(before, line)| Some((before.parse().ok()?, line)))
+            .collect()
+    }
+
+    /// The number of rows.
+    pub fn rows(&self) -> usize {
+        self.metadata.file_metadata().num_rows() as usize
+    }
+
+    /// The groups of rows, in the order of the reference.
+    pub fn groups(&self) -> impl ExactSizeIterator<Item = Group<'_>> {
+        let groups = self.metadata.row_groups();
+        groups.iter().map(|metadata| Group {
+            table: self,
+            metadata,
+        })
+    }
+
+    /// Sequences of the reference with their sizes, as far as whole groups of rows
+    /// are on one sequence: the large ones, without reading any row.
+    pub fn some_sizes(&self) -> Vec<(&[u8], i64)> {
+        let mut sizes: Vec<(&[u8], i64)> = Vec::new();
+        for (name, size) in self.groups().filter_map(|group| group.only_sequence()) {
+            if sizes.last().is_none_or(|(known, _)| *known != name) {
+                sizes.push((name, size));
+            }
+        }
+        sizes
+    }
+
+    /// All chains, in the order of the file they came from.
+    pub fn chains(&self) -> Result<Vec<OwnedChain>, ChainError> {
+        self.collect(|_| true, None)
+    }
+
+    /// The chains with these numbers, which are sorted, in the order of the file.
+    /// `within` are places that together hold all that these chains span.
+    pub fn some_chains(
+        &self,
+        numbers: &[u32],
+        within: &[Place],
+    ) -> Result<Vec<OwnedChain>, ChainError> {
+        self.collect(
+            |number| numbers.binary_search(&number).is_ok(),
+            Some(within),
+        )
+    }
+
+    fn collect(
+        &self,
+        wanted: impl Fn(u32) -> bool + Sync,
+        within: Option<&[Place]>,
+    ) -> Result<Vec<OwnedChain>, ChainError> {
+        /// A row of a chain.
+        struct Part {
+            chain: u32,
+            tile: u32,
+            group: u32,
+            row: u32,
+        }
+        let groups: Vec<Group> = self
+            .groups()
+            .filter(|group| {
+                within.is_none_or(|places| places.iter().any(|place| group.overlaps(place)))
+            })
+            .collect();
+        let read: Vec<(Rows, Vec<Part>)> = groups
+            .par_iter()
+            .enumerate()
+            .map(|(n, group)| {
+                let numbers = group.numbers(Column::Chain, &group.all())?;
+                let ranges = ranges(numbers.len(), |row| wanted(numbers[row] as u32));
+                let rows = Rows::read(group, &ranges)?;
+                let parts = (0..rows.chain.len())
+                    .filter(|&row| wanted(rows.chain[row] as u32))
+                    .map(|row| Part {
+                        chain: rows.chain[row] as u32,
+                        tile: rows.tile[row] as u32,
+                        group: n as u32,
+                        row: row as u32,
+                    })
+                    .collect();
+                Ok((rows, parts))
+            })
+            .collect::<Result<_, ChainError>>()?;
+        let mut parts = Vec::with_capacity(read.iter().map(|(_, parts)| parts.len()).sum());
+        let mut rows = Vec::with_capacity(read.len());
+        for (these, some) in read {
+            rows.push(these);
+            parts.extend(some);
+        }
+        parts.par_sort_unstable_by_key(|part| (part.chain, part.tile));
+
+        let whole: Vec<&[Part]> = parts.chunk_by(|a, b| a.chain == b.chain).collect();
+        whole
+            .par_iter()
+            .map(|parts| {
+                let (first, rows_of_first) = (&parts[0], &rows[parts[0].group as usize]);
+                let mut chain = rows_of_first.header(first.row as usize);
+                let mut goes_on = false;
+                for part in *parts {
+                    let rows = &rows[part.group as usize];
+                    let mut blocks = rows.lists.row(part.row as usize);
+                    if goes_on && let Some(rest) = blocks.next() {
+                        let cut = chain.blocks.last_mut().expect("the block that goes on");
+                        *cut = Block {
+                            size: cut.size + rest.size,
+                            ..rest
+                        };
+                    }
+                    chain.blocks.extend(blocks);
+                    goes_on = rows.continues[part.row as usize];
+                }
+                let aligned = |gap: fn(&Block) -> u32| -> u64 {
+                    let blocks = chain.blocks.iter();
+                    blocks.map(|b| u64::from(b.size) + u64::from(gap(b))).sum()
+                };
+                if aligned(|block| block.gap_reference)
+                    != u64::from(chain.reference_end - chain.reference_start)
+                    || aligned(|block| block.gap_query)
+                        != u64::from(chain.query_end - chain.query_start)
+                {
+                    let reason = format!("rows of chain {} are missing", first.chain);
+                    return Err(table_error(&self.path, reason));
+                }
+                Ok(chain)
+            })
+            .collect()
+    }
+}
+
+/// What is needed to make chains of rows.
+struct Rows {
+    chain: Vec<i64>,
+    tile: Vec<i32>,
+    continues: Vec<bool>,
+    id: Vec<i64>,
+    score: Vec<i64>,
+    t_name: Vec<ByteArray>,
+    t_size: Vec<i64>,
+    t_strand: Vec<ByteArray>,
+    t_start: Vec<i64>,
+    t_end: Vec<i64>,
+    q_name: Vec<ByteArray>,
+    q_size: Vec<i64>,
+    q_strand: Vec<ByteArray>,
+    q_start: Vec<i64>,
+    q_end: Vec<i64>,
+    lists: Lists,
+}
+
+impl Rows {
+    fn read(group: &Group, ranges: &[Range<usize>]) -> Result<Self, ChainError> {
+        let number = |column| group.numbers(column, ranges);
+        Ok(Rows {
+            chain: number(Column::Chain)?,
+            tile: group.tiles(ranges)?,
+            continues: group.continues(ranges)?,
+            id: number(Column::Id)?,
+            score: number(Column::Score)?,
+            t_name: group.text(Column::TName, ranges)?,
+            t_size: number(Column::TSize)?,
+            t_strand: group.text(Column::TStrand, ranges)?,
+            t_start: number(Column::ChainTStart)?,
+            t_end: number(Column::ChainTEnd)?,
+            q_name: group.text(Column::QName, ranges)?,
+            q_size: number(Column::QSize)?,
+            q_strand: group.text(Column::QStrand, ranges)?,
+            q_start: number(Column::ChainQStart)?,
+            q_end: number(Column::ChainQEnd)?,
+            lists: group.lists(ranges)?,
+        })
+    }
+
+    /// The chain of a row, without blocks.
+    fn header(&self, row: usize) -> OwnedChain {
+        let strand = |text: &ByteArray| match text.data() {
+            b"-" => Strand::Minus,
+            _ => Strand::Plus,
+        };
+        OwnedChain {
+            score: self.score[row],
+            reference_name: self.t_name[row].data().to_vec(),
+            reference_size: self.t_size[row] as u32,
+            reference_strand: strand(&self.t_strand[row]),
+            reference_start: self.t_start[row] as u32,
+            reference_end: self.t_end[row] as u32,
+            query_name: self.q_name[row].data().to_vec(),
+            query_size: self.q_size[row] as u32,
+            query_strand: strand(&self.q_strand[row]),
+            query_start: self.q_start[row] as u32,
+            query_end: self.q_end[row] as u32,
+            id: self.id[row] as u64,
+            blocks: Vec::new(),
+        }
+    }
+}
+
+/// The rows from 0 to `rows` that `wanted` picks, as ranges. Few rows between two
+/// ranges are taken along, since skipping them costs more than reading them.
+pub(super) fn ranges(rows: usize, wanted: impl Fn(usize) -> bool) -> Vec<Range<usize>> {
+    const NEAR: usize = 64;
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    for row in (0..rows).filter(|&row| wanted(row)) {
+        match ranges.last_mut() {
+            Some(last) if row - last.end <= NEAR => last.end = row + 1,
+            _ => ranges.push(row..row + 1),
+        }
+    }
+    ranges
+}
+
+/// Some thousand rows that are next to each other on the reference.
+#[derive(Clone, Copy)]
+pub struct Group<'a> {
+    table: &'a Table,
+    metadata: &'a RowGroupMetaData,
+}
+
+impl<'a> Group<'a> {
+    /// The number of rows.
+    pub fn len(&self) -> usize {
+        self.metadata.num_rows() as usize
+    }
+
+    /// Whether there are no rows.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// All rows, for the functions that read a column.
+    pub fn all(&self) -> [Range<usize>; 1] {
+        #[allow(clippy::single_range_in_vec_init)]
+        [0..self.len()]
+    }
+
+    /// The first and the last name of the sequences of the reference, in the order
+    /// of their bytes.
+    pub fn names(&self) -> Option<(&'a [u8], &'a [u8])> {
+        match self.metadata.column(Column::TName as usize).statistics() {
+            Some(Statistics::ByteArray(names)) => {
+                Some((names.min_opt()?.data(), names.max_opt()?.data()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Name and size of the sequence, if all rows are on the same.
+    pub(super) fn only_sequence(&self) -> Option<(&'a [u8], i64)> {
+        let (name, last) = self.names()?;
+        let sizes = self.metadata.column(Column::TSize as usize).statistics();
+        match sizes {
+            Some(Statistics::Int64(sizes)) if name == last => {
+                Some((name, *sizes.min_opt()?)).filter(|(_, size)| Some(size) == sizes.max_opt())
+            }
+            _ => None,
+        }
+    }
+
+    /// The lowest and the highest tile of any sequence.
+    pub fn tile_span(&self) -> Option<(u32, u32)> {
+        match self.metadata.column(Column::Tile as usize).statistics() {
+            Some(Statistics::Int32(tiles)) => Some((
+                u32::try_from(*tiles.min_opt()?).ok()?,
+                u32::try_from(*tiles.max_opt()?).ok()?,
+            )),
+            _ => None,
+        }
+    }
+
+    /// Whether rows of these tiles of a sequence can be in it.
+    pub fn may_have(&self, name: &[u8], tiles: &Range<u32>) -> bool {
+        let Some((first, last)) = self.names() else {
+            return true;
+        };
+        if name < first || name > last {
+            return false;
+        }
+        // With several sequences the lowest tile is that of any of them.
+        first != last
+            || self
+                .tile_span()
+                .is_none_or(|(low, high)| tiles.start <= high && tiles.end > low)
+    }
+
+    /// Whether rows of this place can be in it.
+    fn overlaps(&self, place: &Place) -> bool {
+        let last = place.end.saturating_sub(1).max(place.start);
+        self.may_have(&place.name, &(tile_of(place.start)..tile_of(last) + 1))
+    }
+
+    /// A column of numbers of 64 bits, for the rows in `ranges`.
+    pub fn numbers(&self, column: Column, ranges: &[Range<usize>]) -> Result<Vec<i64>, ChainError> {
+        self.column::<Int64Type>(column, ranges)
+    }
+
+    /// The number of the tile of each row.
+    pub fn tiles(&self, ranges: &[Range<usize>]) -> Result<Vec<i32>, ChainError> {
+        self.column::<Int32Type>(Column::Tile, ranges)
+    }
+
+    /// The number of aligned bases in each row.
+    pub fn aligned(&self, ranges: &[Range<usize>]) -> Result<Vec<i32>, ChainError> {
+        self.column::<Int32Type>(Column::Aligned, ranges)
+    }
+
+    /// Names or strands.
+    pub fn text(
+        &self,
+        column: Column,
+        ranges: &[Range<usize>],
+    ) -> Result<Vec<ByteArray>, ChainError> {
+        self.column::<ByteArrayType>(column, ranges)
+    }
+
+    /// Whether the last block of each row goes on in the next.
+    pub fn continues(&self, ranges: &[Range<usize>]) -> Result<Vec<bool>, ChainError> {
+        self.column::<parquet::data_type::BoolType>(Column::Continues, ranges)
+    }
+
+    /// The blocks of the rows.
+    pub fn lists(&self, ranges: &[Range<usize>]) -> Result<Lists, ChainError> {
+        self.some_lists(ranges, true)
+    }
+
+    /// [`Group::lists`] without the gaps on the query, which are given as 0.
+    pub(super) fn lists_of_reference(&self, ranges: &[Range<usize>]) -> Result<Lists, ChainError> {
+        self.some_lists(ranges, false)
+    }
+
+    fn some_lists(&self, ranges: &[Range<usize>], query: bool) -> Result<Lists, ChainError> {
+        let rows = ranges.iter().map(Range::len).sum();
+        let mut lists = Lists::default();
+        let (mut defined, mut repeated) = (Vec::new(), Vec::new());
+        for (column, list) in [
+            (Column::Size, &mut lists.size),
+            (Column::Dt, &mut lists.dt),
+            (Column::Dq, &mut lists.dq),
+        ] {
+            if column == Column::Dq && !query {
+                break;
+            }
+            defined.clear();
+            repeated.clear();
+            *list = self.read::<Int32Type>(column, ranges, &mut defined, &mut repeated)?;
+            if column == Column::Size {
+                lists.ends.reserve(rows);
+                let mut end = 0;
+                for (n, (defined, repeated)) in defined.iter().zip(&repeated).enumerate() {
+                    if *repeated == 0 && n > 0 {
+                        lists.ends.push(end);
+                    }
+                    end += *defined as u32;
+                }
+                if !defined.is_empty() {
+                    lists.ends.push(end);
+                }
+            }
+        }
+        if !query {
+            lists.dq.resize(lists.size.len(), 0);
+        }
+        if lists.ends.len() != rows
+            || lists.dt.len() != lists.size.len()
+            || lists.dq.len() != lists.size.len()
+        {
+            let reason = "its lists of blocks do not fit to each other";
+            return Err(table_error(&self.table.path, reason));
+        }
+        Ok(lists)
+    }
+
+    fn column<T: DataType>(
+        &self,
+        column: Column,
+        ranges: &[Range<usize>],
+    ) -> Result<Vec<T::T>, ChainError> {
+        self.read::<T>(column, ranges, &mut Vec::new(), &mut Vec::new())
+    }
+
+    fn read<T: DataType>(
+        &self,
+        column: Column,
+        ranges: &[Range<usize>],
+        defined: &mut Vec<i16>,
+        repeated: &mut Vec<i16>,
+    ) -> Result<Vec<T::T>, ChainError> {
+        let error = at(&self.table.path);
+        let rows: usize = ranges.iter().map(Range::len).sum();
+        let mut values = Vec::with_capacity(rows);
+        if rows == 0 {
+            return Ok(values);
+        }
+        let metadata = self.metadata.column(column as usize);
+        let (start, length) = metadata.byte_range();
+        let chunk = Chunk {
+            start,
+            bytes: Whole(&self.table.file)
+                .get_bytes(start, length as usize)
+                .map_err(&error)?,
+        };
+        let pages = SerializedPageReader::new(Arc::new(chunk), metadata, self.len(), None)
+            .map_err(&error)?;
+        let mut reader = ColumnReaderImpl::<T>::new(metadata.column_descr_ptr(), Box::new(pages));
+        let mut row = 0;
+        let mut read = 0;
+        for range in ranges {
+            if range.start > row {
+                reader.skip_records(range.start - row).map_err(&error)?;
+            }
+            read += reader
+                .read_records(range.len(), Some(defined), Some(repeated), &mut values)
+                .map_err(&error)?
+                .0;
+            row = range.end;
+        }
+        if read != rows {
+            return Err(table_error(
+                &self.table.path,
+                "it has fewer rows than it says",
+            ));
+        }
+        Ok(values)
+    }
+}
+
+/// A file that is read at any place, by several threads at once.
+struct Whole<'a>(&'a File);
+
+impl Length for Whole<'_> {
+    fn len(&self) -> u64 {
+        self.0.metadata().map_or(0, |metadata| metadata.len())
+    }
+}
+
+impl ChunkReader for Whole<'_> {
+    type T = bytes::buf::Reader<Bytes>;
+
+    fn get_read(&self, start: u64) -> parquet::errors::Result<Self::T> {
+        let length = self.len().saturating_sub(start) as usize;
+        Ok(self.get_bytes(start, length)?.reader())
+    }
+
+    fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<Bytes> {
+        let mut bytes = vec![0; length];
+        read_at(self.0, &mut bytes, start)?;
+        Ok(bytes.into())
+    }
+}
+
+#[cfg(unix)]
+fn read_at(file: &File, bytes: &mut [u8], start: u64) -> std::io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, bytes, start)
+}
+
+#[cfg(not(unix))]
+fn read_at(file: &File, bytes: &mut [u8], start: u64) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::sync::Mutex;
+    // Clones of a file share their place in it.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _guard = ONE_AT_A_TIME.lock();
+    let mut file = file;
+    file.seek(SeekFrom::Start(start))?;
+    file.read_exact(bytes)
+}
+
+/// The bytes of one column of a group.
+struct Chunk {
+    /// Where they are in the file.
+    start: u64,
+    bytes: Bytes,
+}
+
+impl Length for Chunk {
+    fn len(&self) -> u64 {
+        self.start + self.bytes.len() as u64
+    }
+}
+
+impl ChunkReader for Chunk {
+    type T = bytes::buf::Reader<Bytes>;
+
+    fn get_read(&self, start: u64) -> parquet::errors::Result<Self::T> {
+        self.bytes.get_read(start.saturating_sub(self.start))
+    }
+
+    fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<Bytes> {
+        self.bytes
+            .get_bytes(start.saturating_sub(self.start), length)
+    }
+}

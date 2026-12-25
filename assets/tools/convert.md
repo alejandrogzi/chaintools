@@ -28,9 +28,9 @@
 
 # chaintools convert
 
-Converts chain alignments to VCF, MAF, or BAM.
+Converts chain alignments to VCF, MAF, or BAM, or to a [table](#table) and back.
 
-A chain records alignment geometry but no bases, so both genomes are always required.
+A chain records alignment geometry but no bases, so both genomes are required for VCF, MAF and BAM.
 
 ## Usage
 
@@ -43,6 +43,9 @@ chaintools convert \
   [--output out.vcf] \
   [--gzip | --compress none|gzip|zstd] \
   [--compress-level N]
+
+chaintools convert --to table --species NAME [--chain input.chain] --output store
+chaintools convert --to chain --species NAME --chain store [--output out.chain.gz]
 ```
 
 If `--chain` is omitted, input is read from standard input. If `--output` is omitted, output is written to standard output. The output type is decided by `--to`, so there is one generic `--output` rather than a per-format flag.
@@ -51,7 +54,7 @@ For VCF and MAF the name of the output decides about compression: `.gz` and `.bg
 
 `--reference` and `--query` accept `.2bit`, `.fa`, `.fasta`, `.fna`, and compressed FASTA variants (`.gz`, `.bgz`, `.zst`).
 
-`--to bam` requires a build with the `bam` feature (included in `--all-features`), and rejects the compression options because BAM output is already block-compressed.
+`--to bam` requires a build with the `bam` feature, and rejects the compression options because BAM output is already block-compressed.
 
 ## VCF
 
@@ -82,9 +85,42 @@ Each emitted record is an assembly-alignment segment, not a sequencing read.
 - `CIGAR` uses `=`/`X` (the exact bases are known) plus `I`/`D` for one-sided chain gaps.
 - `FLAG` carries the reverse bit for a `-` query and `SEQ` is the oriented query sequence. `MAPQ` is 0 and `QUAL` is absent. No `@RG`, sample names, read groups, or platform metadata are fabricated.
 
+## Table
+
+A chain file has to be read from its start to find anything in it. `--to table` writes the same chains as a Parquet file, sorted by place, in which [`query`](query.md) and [`depth`](depth.md) find a region without reading the rest. The tables of many species against the same reference make a store:
+
+```bash
+chaintools convert --to table --species mm39 -c hg38.mm39.all.chain.gz -o store
+chaintools convert --to table --species rn7 -c hg38.rn7.all.chain.gz -o store
+```
+
+This writes `store/sp=mm39/chains.parquet` and `store/sp=rn7/chains.parquet`. Without `--species` the output is a single file, whose name has to end in `.parquet`. A species that is there already is replaced, once the new table is complete.
+
+`--to chain` gives the chain file back, in the order it had, with its comments. For a file as `chaintools`, `axtChain` or UCSC write it that is the same text byte for byte. What a chain file can have beyond that is made usual: carriage returns, chains without an id, or a last chain without the empty line behind it.
+
+The whole file is in memory while a table is written or turned back into chains. In between, only what a question needs is read.
+
+**Format.** The reference is divided into tiles of 131,072 bases, and a row is the part of a chain in one tile. A block that crosses the border of a tile is cut there.
+
+| Column | Meaning |
+|:---|:---|
+| `t_name`, `tile` | Sequence of the reference and number of the tile: position / 131072. The rows are in this order |
+| `chain` | Number of the chain in its file, from 0 |
+| `t_start`, `q_start` | Where the first block of the row begins |
+| `t_gap`, `q_gap` | The gap before that block; 0 at the start of a chain and where a block goes on |
+| `aligned` | Aligned bases in the row |
+| `continues` | Whether the last block goes on in the next row of the chain |
+| `id`, `score`, `t_size`, `t_strand`, `q_name`, `q_size`, `q_strand` | As in the header of the chain |
+| `chain_t_start`, `chain_t_end`, `chain_q_start`, `chain_q_end` | The span of the whole chain |
+| `size`, `dt`, `dq` | The blocks as in a chain file: lists of their sizes and of the gaps behind them |
+
+Positions are as in chain files, those of the query on the strand of the chain. A tile inside a gap has a row without blocks; its `t_start` is where the next block begins, in a later tile. Comment lines and the version of the format are in the metadata of the file.
+
+A table is a little smaller than the chain file with gzip: 1.83 GB for 38 sets of human that take 1.99 GB as `.chain.gz` and 6.48 GB as text. A set with 218 MB of `.chain.gz` is converted in 2.3 seconds on 16 threads.
+
 ## Errors
 
-Conversion fails clearly, rather than emitting partial or wrong records, on a missing reference or query sequence, chain coordinates outside a sequence, blocks that do not sum to the header span, an output path equal to the input chain, and — for BAM — an unavailable `bam` feature or a chromosome length that contradicts the reference.
+Conversion fails clearly, rather than emitting partial or wrong records, on a missing reference or query sequence, chain coordinates outside a sequence, blocks that do not sum to the header span, an output path equal to the input chain, a table of another version or that is cut off, and — for BAM — an unavailable `bam` feature or a chromosome length that contradicts the reference.
 
 ## Non-goals
 
