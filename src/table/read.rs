@@ -16,9 +16,13 @@ use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader, RowGroupMe
 use parquet::file::reader::{ChunkReader, Length};
 use parquet::file::serialized_reader::SerializedPageReader;
 use parquet::file::statistics::Statistics;
+use parquet::schema::parser::parse_message_type;
+use parquet::schema::types::SchemaDescriptor;
 use rayon::prelude::*;
 
-use super::{COMMENTS_KEY, Place, VERSION, VERSION_KEY, at, table_error, tile_of};
+use super::{
+    COMMENTS_KEY, Place, SCHEMA, SUMS_KEY, VERSION, VERSION_KEY, at, damaged, table_error, tile_of,
+};
 use crate::{Block, ChainError, OwnedChain, Strand};
 
 /// The columns of a table, in their order.
@@ -49,38 +53,13 @@ pub enum Column {
     Dq,
 }
 
-/// Names of the columns, to see that a file has them.
-const NAMES: [&str; 23] = [
-    "t_name",
-    "tile",
-    "chain",
-    "t_start",
-    "q_start",
-    "t_gap",
-    "q_gap",
-    "aligned",
-    "continues",
-    "id",
-    "score",
-    "t_size",
-    "t_strand",
-    "chain_t_start",
-    "chain_t_end",
-    "q_name",
-    "q_size",
-    "q_strand",
-    "chain_q_start",
-    "chain_q_end",
-    "size",
-    "dt",
-    "dq",
-];
-
 /// The chains of one species.
 pub struct Table {
     path: PathBuf,
     file: File,
     metadata: ParquetMetaData,
+    /// The checksums of the comments and of each column of each group.
+    sums: Vec<u32>,
 }
 
 /// The blocks of some rows.
@@ -130,10 +109,11 @@ impl Table {
         let metadata = ParquetMetaDataReader::new()
             .parse_and_finish(&Whole(&file))
             .map_err(&error)?;
-        let table = Table {
+        let mut table = Table {
             path: path.to_owned(),
             file,
             metadata,
+            sums: Vec::new(),
         };
         match table.value(VERSION_KEY) {
             Some(VERSION) => {}
@@ -143,13 +123,57 @@ impl Table {
             }
             None => return Err(table_error(path, "not written by chaintools")),
         }
+        // Another program can have written it again, with other types.
+        let schema = parse_message_type(SCHEMA).map_err(&error)?;
+        let wanted = SchemaDescriptor::new(Arc::new(schema));
         let columns = table.metadata.file_metadata().schema_descr();
-        let same = columns.num_columns() == NAMES.len()
-            && (0..NAMES.len()).all(|n| columns.column(n).path().parts()[0] == NAMES[n]);
+        let same = columns.num_columns() == wanted.num_columns()
+            && columns
+                .columns()
+                .iter()
+                .zip(wanted.columns())
+                .all(|(is, wanted)| {
+                    is.path() == wanted.path()
+                        && is.physical_type() == wanted.physical_type()
+                        && is.max_def_level() == wanted.max_def_level()
+                        && is.max_rep_level() == wanted.max_rep_level()
+                });
         if !same {
             return Err(table_error(path, "its columns are not those of a table"));
         }
+        let sums = table.value(SUMS_KEY).unwrap_or_default().as_bytes();
+        let sums = sums.chunks(8).map(|sum| {
+            let sum = std::str::from_utf8(sum).ok()?;
+            u32::from_str_radix(sum, 16).ok()
+        });
+        table.sums = sums.collect::<Option<_>>().unwrap_or_default();
+        if !table.is_sound() {
+            return Err(damaged(path));
+        }
         Ok(table)
+    }
+
+    /// Whether the numbers of rows and the places of the columns can be right.
+    fn is_sound(&self) -> bool {
+        let length = Whole(&self.file).len();
+        let groups = self.metadata.row_groups();
+        let rows = groups.iter().try_fold(0i64, |sum, group| {
+            let sound = group.columns().iter().all(|column| {
+                let start = column.dictionary_page_offset();
+                let start = start.unwrap_or(column.data_page_offset());
+                let end = start.checked_add(column.compressed_size());
+                start >= 0
+                    && end.is_some_and(|end| start <= end && end as u64 <= length)
+                    && column.num_values() >= group.num_rows()
+            });
+            let rows = group.num_rows();
+            (sound && rows >= 0).then(|| sum.checked_add(rows))?
+        });
+        let file = self.metadata.file_metadata();
+        let comments = self.value(COMMENTS_KEY).unwrap_or_default();
+        rows == Some(file.num_rows())
+            && self.sums.len() == 1 + groups.len() * file.schema_descr().num_columns()
+            && self.sums[0] == crc32fast::hash(comments.as_bytes())
     }
 
     /// The file.
@@ -179,8 +203,9 @@ impl Table {
     /// The groups of rows, in the order of the reference.
     pub fn groups(&self) -> impl ExactSizeIterator<Item = Group<'_>> {
         let groups = self.metadata.row_groups();
-        groups.iter().map(|metadata| Group {
+        groups.iter().enumerate().map(|(number, metadata)| Group {
             table: self,
+            number,
             metadata,
         })
     }
@@ -338,7 +363,9 @@ impl Chains {
             }
             goes_on = rows.continues[part.row as usize];
         }
+        let last = chain.blocks.last();
         if goes_on
+            || last.is_none_or(|last| (last.gap_reference, last.gap_query) != (0, 0))
             || u64::from(chain.reference_start) + t != u64::from(chain.reference_end)
             || u64::from(chain.query_start) + q != u64::from(chain.query_end)
         {
@@ -462,6 +489,7 @@ pub(super) fn ranges(rows: usize, wanted: impl Fn(usize) -> bool) -> Vec<Range<u
 #[derive(Clone, Copy)]
 pub struct Group<'a> {
     table: &'a Table,
+    number: usize,
     metadata: &'a RowGroupMetaData,
 }
 
@@ -533,8 +561,9 @@ impl<'a> Group<'a> {
 
     /// Whether rows of this place can be in it.
     fn overlaps(&self, place: &Place) -> bool {
-        let last = place.end.saturating_sub(1).max(place.start);
-        self.may_have(&place.name, &(tile_of(place.start)..tile_of(last) + 1))
+        // With the tile of the end: a last block of 0 bases can be there alone.
+        let tiles = tile_of(place.start)..tile_of(place.end) + 1;
+        self.may_have(&place.name, &tiles)
     }
 
     /// A column of numbers of 64 bits, for the rows in `ranges`.
@@ -653,12 +682,14 @@ impl<'a> Group<'a> {
         }
         let metadata = self.metadata.column(column as usize);
         let (start, length) = metadata.byte_range();
-        let chunk = Chunk {
-            start,
-            bytes: Whole(&self.table.file)
-                .get_bytes(start, length as usize)
-                .map_err(&error)?,
-        };
+        let bytes = Whole(&self.table.file)
+            .get_bytes(start, length as usize)
+            .map_err(&error)?;
+        let columns = self.metadata.num_columns();
+        if crc32fast::hash(&bytes) != self.table.sums[1 + self.number * columns + column as usize] {
+            return Err(damaged(&self.table.path));
+        }
+        let chunk = Chunk { start, bytes };
         let pages = SerializedPageReader::new(Arc::new(chunk), metadata, self.len(), None)
             .map_err(&error)?;
         let mut reader = ColumnReaderImpl::<T>::new(metadata.column_descr_ptr(), Box::new(pages));

@@ -7,11 +7,11 @@ use std::path::{Path, PathBuf};
 
 use chaintools::table::Store;
 use clap::Args;
-use duckdb::Connection;
 use duckdb::arrow::util::display::{ArrayFormatter, FormatOptions};
 use duckdb::core::{DataChunkHandle, LogicalTypeHandle, LogicalTypeId};
 use duckdb::vscalar::{ScalarFunctionSignature, VScalar};
 use duckdb::vtab::arrow::WritableVector;
+use duckdb::{Config, Connection};
 
 use super::CliError;
 use super::output::{CompressArgs, threads};
@@ -101,8 +101,15 @@ pub fn run<R: BufRead, W: Write>(
     );
 
     let database = open(&store, args.memory.as_deref()).map_err(error)?;
-    let mut statement = database.prepare(&question).map_err(error)?;
-    let batches = statement.query_arrow([]).map_err(error)?;
+    let mut statement = database
+        .prepare(&question)
+        .map_err(|problem| match problem {
+            duckdb::Error::DuckDBFailure(_, None) => {
+                CliError::Message("there is no statement in the question".to_owned())
+            }
+            problem => error(problem),
+        })?;
+    let batches = statement.stream_arrow([]).map_err(error)?;
     let rows = encoding.write_to(args.output.as_deref(), stdout, |out| {
         let schema = batches.get_schema();
         let names: Vec<&str> = schema
@@ -114,6 +121,7 @@ pub fn run<R: BufRead, W: Write>(
         let options = FormatOptions::new().with_null(".");
         let mut rows = 0;
         for batch in batches {
+            let batch = batch.map_err(error)?;
             let columns = batch
                 .columns()
                 .iter()
@@ -141,7 +149,10 @@ fn error(error: duckdb::Error) -> CliError {
 
 /// A database in memory with the views of the store.
 fn open(store: &Store, memory: Option<&str>) -> duckdb::Result<Connection> {
-    let database = Connection::open_in_memory()?;
+    // What does not fit into the memory allowed goes there. DuckDB removes it.
+    let spill = std::env::temp_dir().join(format!("chaintools-sql-{}", std::process::id()));
+    let config = Config::default().with("temp_directory", spill.to_string_lossy())?;
+    let database = Connection::open_in_memory_with_flags(config)?;
     database.register_scalar_function::<BlockStarts>("block_starts")?;
     let quoted = |text: &str| format!("'{}'", text.replace('\'', "''"));
     if let Some(memory) = memory {
@@ -181,7 +192,8 @@ fn open(store: &Store, memory: Option<&str>) -> duckdb::Result<Connection> {
                unnest(block_starts(t_start, size, dt)) AS t,
                unnest(block_starts(q_start, size, dq)) AS q,
                unnest(size)::BIGINT AS bases
-             FROM tiles WHERE aligned > 0);
+             FROM tiles WHERE aligned > 0)
+           WHERE bases > 0;
          CREATE MACRO blocks_at(name, first, last) AS TABLE
            SELECT * FROM blocks WHERE t_name = name
              AND tile BETWEEN first >> 17 AND (last - 1) >> 17

@@ -9,6 +9,7 @@ use std::fs::File;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use bytes::Bytes;
 use parquet::basic::{Compression, Encoding, ZstdLevel};
@@ -21,7 +22,9 @@ use parquet::schema::parser::parse_message_type;
 use parquet::schema::types::{ColumnPath, SchemaDescPtr};
 use rayon::prelude::*;
 
-use super::{COMMENTS_KEY, SCHEMA, TILE_BITS, VERSION, VERSION_KEY, at, table_error, tile_of};
+use super::{
+    COMMENTS_KEY, SCHEMA, SUMS_KEY, TILE_BITS, VERSION, VERSION_KEY, at, table_error, tile_of,
+};
 use crate::{Block, ChainError, OwnedChainHeader, Strand};
 
 /// A row group ends after this many rows, blocks or tiles, whichever comes first. A
@@ -257,16 +260,17 @@ impl Writer {
     /// The file gets its name when it is complete, so no reader ever sees a part
     /// of it, and one that was there before stays whole until then.
     pub fn finish(self, path: &Path) -> Result<(u64, u64), ChainError> {
+        // Several programs, or threads of one, can write the same table at once.
+        static WRITTEN: AtomicU32 = AtomicU32::new(0);
+        let number = WRITTEN.fetch_add(1, Ordering::Relaxed);
         let mut part_path = path.as_os_str().to_owned();
-        part_path.push(".part");
+        part_path.push(format!(".part-{}-{number}", std::process::id()));
         let part_path = Path::new(&part_path);
-        let done = File::create(part_path)
-            .map_err(ChainError::from)
-            .and_then(|file| self.write(file, path))
-            .and_then(|counts| {
-                std::fs::rename(part_path, path)?;
-                Ok(counts)
-            });
+        let file = File::create_new(part_path).map_err(|error| table_error(path, error))?;
+        let done = self.write(file, path).and_then(|counts| {
+            std::fs::rename(part_path, path)?;
+            Ok(counts)
+        });
         if done.is_err() {
             let _ = std::fs::remove_file(part_path);
         }
@@ -337,6 +341,7 @@ impl Writer {
         let mut writer =
             SerializedFileWriter::new(file, schema, properties.clone()).map_err(&error)?;
         writer.append_key_value_metadata(KeyValue::new(VERSION_KEY.into(), VERSION.to_owned()));
+        let mut sums = format!("{:08x}", crc32fast::hash(comments.as_bytes()));
         if !comments.is_empty() {
             writer.append_key_value_metadata(KeyValue::new(COMMENTS_KEY.into(), comments));
         }
@@ -351,11 +356,13 @@ impl Writer {
             for group in encoded? {
                 let mut out = writer.next_row_group().map_err(&error)?;
                 for (bytes, close) in group {
+                    let _ = write!(sums, "{:08x}", crc32fast::hash(&bytes));
                     out.append_column(&bytes, close).map_err(&error)?;
                 }
                 out.close().map_err(&error)?;
             }
         }
+        writer.append_key_value_metadata(KeyValue::new(SUMS_KEY.into(), sums));
         writer.close().map_err(&error)?;
         Ok((chains as u64, keys.len() as u64))
     }

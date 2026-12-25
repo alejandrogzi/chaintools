@@ -417,6 +417,7 @@ version = "0.0.16"
 dependencies = [
  "bytes",
  "clap",
+ "crc32fast",
  "duckdb",
  "flate2",
  "genepred",

@@ -54,4 +54,4 @@ This is the number of species that are aligned, not whether they have the same b
 
 ## Speed and memory
 
-The reference is worked on in parts of 4 million bases, so memory does not grow with the genome. The whole of human with 38 sets of chains takes 7 seconds on 16 threads, with 0.2 GB for windows and 0.8 GB for every base.
+The reference is worked on in parts of 4 million bases, so memory does not grow with the genome. The whole of human with 38 sets of chains takes 7 to 8 seconds on 16 threads, with 0.2 GB for windows and 0.8 GB for every base. Many places of a BED file are found faster if the file is sorted.

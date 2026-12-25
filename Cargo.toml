@@ -22,7 +22,7 @@ zstd = ["dep:zstd"]
 parallel = ["rayon"]
 # Chains as a table in Parquet files, and the commands that ask it. Needs a C
 # compiler, for zstd.
-table = ["dep:parquet", "dep:bytes", "parallel"]
+table = ["dep:parquet", "dep:bytes", "dep:crc32fast", "parallel"]
 # The command `sql`: DuckDB inside chaintools. Needs a C++ compiler, builds for
 # several minutes and makes the program ten times as large, so it is not part of
 # the usual build.
@@ -37,6 +37,7 @@ bam = ["dep:noodles-bam", "dep:noodles-core", "dep:noodles-sam"]
 [dependencies]
 bytes = { version = "1", optional = true }
 clap = { version = "4", features = ["derive"], optional = true }
+crc32fast = { version = "1", optional = true }
 duckdb = { version = "1.20001", optional = true, features = ["bundled", "parquet", "vscalar"] }
 flate2 = { version = "1", optional = true, default-features = false }
 genepred = { version = "0.0.16", optional = true }
