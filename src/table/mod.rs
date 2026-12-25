@@ -57,6 +57,9 @@ const VERSION_KEY: &str = "chaintools.table";
 const VERSION: &str = "1";
 /// Key with the comment lines, each after the number of chains before it and a tab.
 const COMMENTS_KEY: &str = "chaintools.comments";
+/// Key with checksums, CRC-32 as 8 digits each: of the comments, and of the bytes of
+/// each column of each group of rows in their order.
+const SUMS_KEY: &str = "chaintools.crc32";
 
 const SCHEMA: &str = "message chains {
   required binary t_name (STRING);
@@ -97,6 +100,14 @@ fn table_error(path: &Path, error: impl std::fmt::Display) -> ChainError {
         format!("chain table {}: {error}", path.display()),
     )
     .into()
+}
+
+/// An error of a table whose checksums are not those of what is in it.
+fn damaged(path: &Path) -> ChainError {
+    table_error(
+        path,
+        "it is damaged, or was written again by another program",
+    )
 }
 
 /// Adds the path to an error of the Parquet library.

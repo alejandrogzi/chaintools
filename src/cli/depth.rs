@@ -212,6 +212,9 @@ pub fn run<W: Write>(args: DepthArgs, stdout: &mut W) -> Result<(), CliError> {
         }
         Ok(line.finish()?)
     })?;
+    if sum == 0 {
+        log::warn!("depth: no chain at any of the places. Are the names those of the reference?");
+    }
     super::log_summary(
         "depth",
         &[

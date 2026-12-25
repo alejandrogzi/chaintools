@@ -55,6 +55,9 @@ fn chains(seed: u64) -> String {
     let mut text = String::from("##matrix=16 91\n# made up\n");
     // Over the end of the first 4 million bases of a sequence.
     text.push_str("chain 7 chr2 5242880 + 4194000 4199000 q|0.1 9000 - 100 5100 3\n5000\n\n");
+    // A block of 0 bases between two gaps.
+    text.push_str("chain 8 chr1 1179653 + 500000 500120 q|0.1 9000 - 0 120 4\n");
+    text.push_str("10\t50\t70\n0\t50\t30\n10\n\n");
     for n in 0..240 {
         let all = sequences();
         let (name, size) = &all[match dice.below(4) {
@@ -375,6 +378,7 @@ fn tables_give_the_text_back_and_answer_like_it() {
     let mut places: Vec<(String, u32, u32)> = vec![
         ("chr1".to_owned(), 0, 9 * TILE + 5),
         ("none".to_owned(), 3, 70),
+        ("chr1".to_owned(), 500_020, 500_109),
     ];
     for _ in 0..400 {
         let border = (1 + dice.below(8)) * TILE;
@@ -455,6 +459,14 @@ fn tables_give_the_text_back_and_answer_like_it() {
     blocks.sort();
     assert!(found == blocks);
 
+    // A last block of 0 bases, alone in its tile and its group of rows.
+    let text =
+        "chain 5 chr1 26214400 + 0 16777216 q 26214400 + 0 16777216 1\n16777206\t10\t10\n0\n\n";
+    fs::write(dir.0.join("empty.chain"), text).unwrap();
+    dir.done("convert --to table -c empty.chain -o empty.parquet", None);
+    let found = dir.done("query -s empty.parquet -r chr1:1-100 -f chain", None);
+    assert!(found == text.as_bytes());
+
     // Whole chains, and a region as browsers write it.
     let found = dir.done(
         "query -s store --species c.2 -r chr1:131,073-131,073 --all -f chain",
@@ -531,9 +543,8 @@ fn tables_give_the_text_back_and_answer_like_it() {
 
     #[cfg(feature = "sql")]
     {
-        // The same blocks, with those that are empty left out.
         let sql = "SELECT t_name, t_start, t_end, 'p0', species, q_name, q_start, q_end, q_strand, id, score \
-                   FROM blocks_at('chr1', 0, 1179653) WHERE t_end > t_start ORDER BY species, chain, t_start";
+                   FROM blocks_at('chr1', 0, 1179653) ORDER BY species, chain, t_start";
         fs::write(dir.0.join("question.sql"), sql).unwrap();
         let mut found = lines(dir.done("sql -s store --memory 2GB", Some("question.sql")));
         assert!(found.remove(0).starts_with("t_name\tt_start\tt_end\t"));
@@ -555,9 +566,9 @@ fn tables_give_the_text_back_and_answer_like_it() {
             found,
             [
                 "species\tn\tx",
-                "ab-1\t241\t.",
-                "c.2\t241\t.",
-                "z_3\t241\t."
+                "ab-1\t242\t.",
+                "c.2\t242\t.",
+                "z_3\t242\t."
             ]
         );
         assert!(
@@ -594,6 +605,7 @@ fn wrong_input_is_an_error_and_leaves_no_table() {
         ("depth -s store", "different references"),
         ("query -s store --species a -r chr2", "chr2"),
         ("query -s store --species a -r chr1:0-5", "counted from 1"),
+        ("query -s store --species a -r chr1:01:5", "\"chr1:01:5\""),
         (
             "query -s store --species a,x -r chr1:1-5",
             "no species \"x\"",
@@ -624,8 +636,13 @@ fn wrong_input_is_an_error_and_leaves_no_table() {
         let said = dir.error(args, None);
         assert!(said.contains(wanted), "{args}: {said}");
     }
-    // A table that is cut off or that another program wrote.
+    // A table that is cut off, and one with another byte in it.
     let table = fs::read(dir.0.join("store/sp=a/chains.parquet")).unwrap();
     fs::write(dir.0.join("cut.parquet"), &table[..table.len() - 9]).unwrap();
     dir.error("convert --to chain -c cut.parquet", None);
+    let mut other = table;
+    other[9] ^= 1;
+    fs::write(dir.0.join("other.parquet"), other).unwrap();
+    let said = dir.error("convert --to chain -c other.parquet", None);
+    assert!(said.contains("damaged"), "{said}");
 }

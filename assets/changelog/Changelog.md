@@ -5,7 +5,7 @@ All notable changes to **chaintools** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.0.16] - 2026-12-25
+## [0.0.16] - 2026-12-26
 
 ### Added
 
@@ -20,7 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a table, as a matrix of places and species, as blocks, or as whole chains.
   203,064 exons in 38 sets take 5 seconds, one takes 0.04 seconds.
 - **`depth`** counts the species that are aligned to each base of the reference,
-  or their mean in windows, as a bedGraph. 7 seconds for all of human and 38 sets,
+  or their mean in windows, as a bedGraph. 8 seconds for all of human and 38 sets,
   with less than 1 GB of memory.
 - **`sql`** asks a store in SQL, with DuckDB built in. Only with the feature `sql`,
   which takes several minutes to build.

@@ -46,8 +46,8 @@ chaintools query --store store --bed exons.bed --format matrix -o exons.tsv.gz
 |:---|:---|
 | `-s, --store <PATH>` | Folder with the tables, or a single `.parquet` file |
 | `--species <A,B,...>` | Only these species, in this order. By default all in the store |
-| `-r, --region <REGION>` | `chr17`, or `chr17:7,673,535-7,673,608` as in genome browsers: counted from 1, both ends included. Can be given several times |
-| `-b, --bed <PATH>` | Places from a BED file, plain or compressed. The fourth column is their name |
+| `-r, --region <REGION>` | `chr17`, or `chr17:7,673,535-7,673,608` as in genome browsers: counted from 1, both ends included. Can be given several times. A name can have colons, like `HLA-A*01:01:01:01` |
+| `-b, --bed <PATH>` | Places from a BED file, plain or compressed, of one base or more. The fourth column is their name |
 | `-f, --format <FORMAT>` | `table` (default), `matrix`, `blocks` or `chain` |
 | `--all` | All chains at a place, not only the best |
 | `-o, --output <PATH>` | Compressed if the name ends in `.gz`, `.bgz` or `.zst`, see [compressed files](../usage/usage.md#compressed-files) |

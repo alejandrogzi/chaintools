@@ -116,9 +116,9 @@ impl PlaceArgs {
 fn span(region: &str) -> Result<Option<(Vec<u8>, u32, u32)>, CliError> {
     let digits =
         |text: &str| !text.is_empty() && text.bytes().all(|c| c.is_ascii_digit() || c == b',');
-    // Names can have colons, as those of the HLA genes do.
+    // Names can have colons and numbers behind them, like HLA-A*01:01:01:01.
     let parts = region.rsplit_once(':').and_then(|(name, span)| {
-        let (first, last) = span.split_once('-').unwrap_or((span, span));
+        let (first, last) = span.split_once('-')?;
         (digits(first) && digits(last)).then_some((name, first, last))
     });
     let Some((name, first, last)) = parts else {

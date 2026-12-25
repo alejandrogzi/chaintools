@@ -47,7 +47,7 @@ chaintools sql --store store -o result.tsv.gz < question.sql
 |:---|:---|
 | `-s, --store <PATH>` | Folder with the tables, or a single `.parquet` file |
 | `--species <A,B,...>` | Only these species. By default all in the store |
-| `--memory <SIZE>` | Memory that DuckDB may use, like `8GB` |
+| `--memory <SIZE>` | Memory that DuckDB may use, like `8GB`. What does not fit goes to the folder for temporary files, which `TMPDIR` can name |
 | `-o, --output <PATH>` | Text with tabs, compressed if the name ends in `.gz`, `.bgz` or `.zst` |
 
 The result of the last statement is written, with the names of the columns in the first line and `.` for NULL. `COPY (...) TO 'result.parquet'` writes other formats.
@@ -61,7 +61,7 @@ The result of the last statement is written, with the names of the columns in th
 | `blocks_at(name, start, end)` | Those blocks that overlap a place, found without reading the rest |
 | `tiles` | The [table](convert.md#table) itself |
 
-Positions count from 0 and exclude the end, and those of the query are on its plus strand, also in `chains`. `id` need not be unique in a file, `chain` is. A block that crosses a multiple of 131,072 on the reference is two rows of `blocks`.
+Positions count from 0 and exclude the end, and those of the query are on its plus strand, also in `chains`. `id` need not be unique in a file, `chain` is. A block that crosses a multiple of 131,072 on the reference is two rows of `blocks`; blocks of 0 bases are left out.
 
 A condition on `t_name`, or on `tile` (position / 131072), skips the other parts of the files.
 

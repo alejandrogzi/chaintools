@@ -114,13 +114,13 @@ The whole file is in memory while a table is written or turned back into chains.
 | `chain_t_start`, `chain_t_end`, `chain_q_start`, `chain_q_end` | The span of the whole chain |
 | `size`, `dt`, `dq` | The blocks as in a chain file: lists of their sizes and of the gaps behind them |
 
-Positions are as in chain files, those of the query on the strand of the chain. A tile inside a gap has a row without blocks; its `t_start` is where the next block begins, in a later tile. Comment lines and the version of the format are in the metadata of the file.
+Positions are as in chain files, those of the query on the strand of the chain. A tile inside a gap has a row without blocks; its `t_start` is where the next block begins, in a later tile. Comment lines, the version of the format and checksums of all columns are in the metadata of the file. `chaintools` reads only tables that it wrote itself: one that is damaged, or that another program has written again, is an error.
 
 A table is a little smaller than the chain file with gzip: 1.83 GB for 38 sets of human that take 1.99 GB as `.chain.gz` and 6.48 GB as text. A set with 218 MB of `.chain.gz` is converted in 2.3 seconds on 16 threads.
 
 ## Errors
 
-Conversion fails clearly, rather than emitting partial or wrong records, on a missing reference or query sequence, chain coordinates outside a sequence, blocks that do not sum to the header span, an output path equal to the input chain, a table of another version or that is cut off, and — for BAM — an unavailable `bam` feature or a chromosome length that contradicts the reference.
+Conversion fails clearly, rather than emitting partial or wrong records, on a missing reference or query sequence, chain coordinates outside a sequence, blocks that do not sum to the header span, an output path equal to the input chain, a table of another version or that is damaged, and — for BAM — an unavailable `bam` feature or a chromosome length that contradicts the reference.
 
 ## Non-goals
 

@@ -3,8 +3,8 @@
 
 //! Questions about places of the reference.
 
-use std::collections::HashMap;
-use std::ops::Range;
+use std::collections::{BTreeMap, HashMap};
+use std::ops::{Bound, Range};
 
 use parquet::data_type::ByteArray;
 use rayon::prelude::*;
@@ -36,13 +36,13 @@ type RowPieces<'p> = (Vec<Range<usize>>, Vec<&'p [Piece]>);
 
 /// Places, sorted to be looked for in tables.
 pub struct Places<'a> {
-    pieces: HashMap<&'a [u8], Vec<Piece>>,
+    pieces: BTreeMap<&'a [u8], Vec<Piece>>,
     count: usize,
 }
 
 impl<'a> Places<'a> {
     pub fn new(places: impl IntoIterator<Item = &'a Place>) -> Self {
-        let mut pieces: HashMap<&[u8], Vec<Piece>> = HashMap::new();
+        let mut pieces: BTreeMap<&[u8], Vec<Piece>> = BTreeMap::new();
         let mut count = 0;
         for place in places {
             let these = pieces.entry(place.name.as_slice()).or_default();
@@ -79,21 +79,19 @@ impl<'a> Places<'a> {
 
     /// Whether a group of rows can have something for any place.
     fn may_be_in(&self, group: &Group) -> bool {
-        self.pieces.iter().any(|(name, pieces)| {
-            let (Some(first), Some(last)) = (pieces.first(), pieces.last()) else {
-                return false;
-            };
-            if !group.may_have(name, &(first.tile..last.tile + 1)) {
-                return false;
-            }
-            match (group.names(), group.tile_span()) {
-                (Some((low, high)), Some((first, last))) if low == high => {
-                    let next = pieces.partition_point(|piece| piece.tile < first);
-                    pieces.get(next).is_some_and(|piece| piece.tile <= last)
-                }
-                _ => true,
-            }
-        })
+        let Some((low, high)) = group.names().filter(|(low, high)| low <= high) else {
+            return true;
+        };
+        let names = (Bound::Included(low), Bound::Included(high));
+        let mut between = self.pieces.range::<[u8], _>(names);
+        match group.tile_span() {
+            // With several sequences the lowest tile is that of any of them.
+            Some((first, last)) if low == high => between.any(|(_, pieces)| {
+                let next = pieces.partition_point(|piece| piece.tile < first);
+                pieces.get(next).is_some_and(|piece| piece.tile <= last)
+            }),
+            _ => between.next().is_some(),
+        }
     }
 
     /// The rows of a group that are in tiles with pieces: as ranges, and for each
@@ -357,15 +355,15 @@ impl Found {
                     }
                 }
                 if aligned == 0 {
-                    // The gap that ends where block `first` begins.
-                    q_last = starts[first].1;
+                    // From the last block before the place to the first behind it.
+                    // There can be blocks of 0 bases between them.
+                    let next = starts.partition_point(|&(t, _)| t < end);
+                    q_last = starts[next.min(ends.len())].1;
                     q_first = if first > 0 {
-                        {
-                            let (t, q) = starts[first - 1];
-                            q + ends[first - 1] - t
-                        }
+                        let (t, q) = starts[first - 1];
+                        q + ends[first - 1] - t
                     } else {
-                        q_last - q_gap[row]
+                        q_start[row] - q_gap[row]
                     };
                 }
                 let (q_start, q_end) = on_plus(strand, size, q_first as u32, q_last as u32);
