@@ -4,12 +4,14 @@
 //! What the commands for tables share, and `convert` to a table and back.
 
 use std::io::{BufRead, Read, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use chaintools::io::storage::open_text;
 use chaintools::io::writer::LineWriter;
-use chaintools::table::{Part, Place, Store, Writer, species_file};
-use chaintools::{OwnedChain, StreamItem, StreamingReader};
+use chaintools::table::{Chains, Part, Place, Store, Writer, species_file};
+use chaintools::{StreamItem, StreamingReader};
 use clap::Args;
 
 use super::CliError;
@@ -283,29 +285,40 @@ fn to_chain<W: Write>(
         let mut done = 0;
         for (before, line) in table.comments() {
             let next = (before as usize).clamp(done, chains.len());
-            write_chains(&chains[done..next], &mut out)?;
+            write_chains(&chains, done..next, &mut out)?;
             writeln!(out, "{line}")?;
             done = next;
         }
-        write_chains(&chains[done..], &mut out)
+        write_chains(&chains, done..chains.len(), &mut out)
     })?;
     super::log_summary("convert", &[("chains", chains.len() as u64)]);
     Ok(())
 }
 
-/// Writes chains as text, on several threads.
-pub fn write_chains<W: Write>(chains: &[OwnedChain], out: &mut W) -> Result<(), CliError> {
+/// Writes some of the chains as text, on several threads.
+pub fn write_chains<W: Write>(
+    chains: &Chains,
+    some: Range<usize>,
+    out: &mut W,
+) -> Result<(), CliError> {
+    let failed = Mutex::new(None);
     write_items(
-        chains.len(),
-        |n| 100 + 12 * chains[n].blocks.len(),
+        some.len(),
+        |n| 100 + 12 * chains.blocks(some.start + n),
         |n, text| {
-            let mut text = LineWriter::new(text);
-            let written = text
-                .header(&chains[n], chains[n].id)
-                .and_then(|()| text.blocks(&chains[n].blocks))
-                .and_then(|()| text.finish());
-            written.expect("writing to memory cannot fail");
+            let mut out = LineWriter::new(text);
+            let written = chains.get(some.start + n).and_then(|chain| {
+                out.header(&chain, chain.id)?;
+                out.blocks(&chain.blocks)?;
+                out.finish()
+            });
+            if let Err(error) = written {
+                let mut failed = failed.lock().unwrap_or_else(PoisonError::into_inner);
+                failed.get_or_insert(error);
+            }
         },
         out,
-    )
+    )?;
+    let failed = failed.into_inner().unwrap_or_else(PoisonError::into_inner);
+    failed.map_or(Ok(()), |error| Err(error.into()))
 }

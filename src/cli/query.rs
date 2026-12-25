@@ -160,7 +160,7 @@ pub fn run<W: Write>(args: QueryArgs, stdout: &mut W) -> Result<(), CliError> {
         if args.format == Format::Chain {
             let (chains, within): (Vec<u32>, Vec<Place>) = wanted.into_iter().unzip();
             let chains = store.species[0].1.some_chains(&chains, &within)?;
-            write_chains(&chains, &mut out)?;
+            write_chains(&chains, 0..chains.len(), &mut out)?;
         }
         Ok(())
     })?;

@@ -3,6 +3,7 @@
 
 //! Reads tables, only the columns and rows that are asked for.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -197,17 +198,13 @@ impl Table {
     }
 
     /// All chains, in the order of the file they came from.
-    pub fn chains(&self) -> Result<Vec<OwnedChain>, ChainError> {
+    pub fn chains(&self) -> Result<Chains, ChainError> {
         self.collect(|_| true, None)
     }
 
     /// The chains with these numbers, which are sorted, in the order of the file.
     /// `within` are places that together hold all that these chains span.
-    pub fn some_chains(
-        &self,
-        numbers: &[u32],
-        within: &[Place],
-    ) -> Result<Vec<OwnedChain>, ChainError> {
+    pub fn some_chains(&self, numbers: &[u32], within: &[Place]) -> Result<Chains, ChainError> {
         self.collect(
             |number| numbers.binary_search(&number).is_ok(),
             Some(within),
@@ -218,32 +215,28 @@ impl Table {
         &self,
         wanted: impl Fn(u32) -> bool + Sync,
         within: Option<&[Place]>,
-    ) -> Result<Vec<OwnedChain>, ChainError> {
-        /// A row of a chain.
-        struct Part {
-            chain: u32,
-            tile: u32,
-            group: u32,
-            row: u32,
-        }
+    ) -> Result<Chains, ChainError> {
         let groups: Vec<Group> = self
             .groups()
             .filter(|group| {
                 within.is_none_or(|places| places.iter().any(|place| group.overlaps(place)))
             })
             .collect();
-        let read: Vec<(Rows, Vec<Part>)> = groups
+        let read: Vec<(Rows, Vec<RowOf>)> = groups
             .par_iter()
             .enumerate()
             .map(|(n, group)| {
-                let numbers = group.numbers(Column::Chain, &group.all())?;
-                let ranges = ranges(numbers.len(), |row| wanted(numbers[row] as u32));
+                let numbers = group.small_numbers(Column::Chain, &group.all())?;
+                let ranges = ranges(numbers.len(), |row| wanted(numbers[row]));
                 let rows = Rows::read(group, &ranges)?;
-                let parts = (0..rows.chain.len())
-                    .filter(|&row| wanted(rows.chain[row] as u32))
-                    .map(|row| Part {
-                        chain: rows.chain[row] as u32,
-                        tile: rows.tile[row] as u32,
+                let tiles = group.tiles(&ranges)?;
+                let numbers = ranges.iter().flat_map(|range| &numbers[range.clone()]);
+                let parts = numbers.zip(tiles).enumerate();
+                let parts = parts
+                    .filter(|(_, (chain, _))| wanted(**chain))
+                    .map(|(row, (&chain, tile))| RowOf {
+                        chain,
+                        tile: tile as u32,
                         group: n as u32,
                         row: row as u32,
                     })
@@ -252,88 +245,175 @@ impl Table {
             })
             .collect::<Result<_, ChainError>>()?;
         let mut parts = Vec::with_capacity(read.iter().map(|(_, parts)| parts.len()).sum());
-        let mut rows = Vec::with_capacity(read.len());
-        for (these, some) in read {
-            rows.push(these);
+        let mut groups = Vec::with_capacity(read.len());
+        for (rows, some) in read {
+            groups.push(rows);
             parts.extend(some);
         }
         parts.par_sort_unstable_by_key(|part| (part.chain, part.tile));
+        let mut ends = Vec::new();
+        for (n, part) in parts.iter().enumerate() {
+            if parts.get(n + 1).is_none_or(|next| next.chain != part.chain) {
+                ends.push(n + 1);
+            }
+        }
+        Ok(Chains {
+            path: self.path.clone(),
+            groups,
+            parts,
+            ends,
+        })
+    }
+}
 
-        let whole: Vec<&[Part]> = parts.chunk_by(|a, b| a.chain == b.chain).collect();
-        whole
-            .par_iter()
-            .map(|parts| {
-                let (first, rows_of_first) = (&parts[0], &rows[parts[0].group as usize]);
-                let mut chain = rows_of_first.header(first.row as usize);
-                let mut goes_on = false;
-                for part in *parts {
-                    let rows = &rows[part.group as usize];
-                    let mut blocks = rows.lists.row(part.row as usize);
-                    if goes_on && let Some(rest) = blocks.next() {
-                        let cut = chain.blocks.last_mut().expect("the block that goes on");
+/// Where a row of a chain is.
+struct RowOf {
+    chain: u32,
+    tile: u32,
+    group: u32,
+    row: u32,
+}
+
+/// Chains as they are in a table. Each is put together when it is asked for, since
+/// all of them would take several times the memory.
+pub struct Chains {
+    path: PathBuf,
+    groups: Vec<Rows>,
+    /// The rows of all chains, those of each together and in order.
+    parts: Vec<RowOf>,
+    /// Where the rows of each chain end.
+    ends: Vec<usize>,
+}
+
+impl Chains {
+    /// The number of chains.
+    pub fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    /// Whether there are none.
+    pub fn is_empty(&self) -> bool {
+        self.ends.is_empty()
+    }
+
+    fn parts(&self, n: usize) -> &[RowOf] {
+        let first = if n == 0 { 0 } else { self.ends[n - 1] };
+        &self.parts[first..self.ends[n]]
+    }
+
+    /// About how many blocks a chain has.
+    pub fn blocks(&self, n: usize) -> usize {
+        let rows = self.parts(n).iter();
+        rows.map(|part| {
+            self.groups[part.group as usize]
+                .lists
+                .row(part.row as usize)
+                .len()
+        })
+        .sum()
+    }
+
+    /// The chain at place `n`, counted from 0.
+    pub fn get(&self, n: usize) -> Result<OwnedChain, ChainError> {
+        let parts = self.parts(n);
+        let mut chain = self.groups[parts[0].group as usize].header(parts[0].row as usize);
+        chain.blocks.reserve_exact(self.blocks(n));
+        let mut goes_on = false;
+        let (mut t, mut q) = (0, 0);
+        for part in parts {
+            let rows = &self.groups[part.group as usize];
+            for block in rows.lists.row(part.row as usize) {
+                t += u64::from(block.size) + u64::from(block.gap_reference);
+                q += u64::from(block.size) + u64::from(block.gap_query);
+                match chain.blocks.last_mut() {
+                    Some(cut) if goes_on => {
                         *cut = Block {
-                            size: cut.size + rest.size,
-                            ..rest
-                        };
+                            size: cut.size.saturating_add(block.size),
+                            ..block
+                        }
                     }
-                    chain.blocks.extend(blocks);
-                    goes_on = rows.continues[part.row as usize];
+                    _ => chain.blocks.push(block),
                 }
-                let aligned = |gap: fn(&Block) -> u32| -> u64 {
-                    let blocks = chain.blocks.iter();
-                    blocks.map(|b| u64::from(b.size) + u64::from(gap(b))).sum()
-                };
-                if aligned(|block| block.gap_reference)
-                    != u64::from(chain.reference_end - chain.reference_start)
-                    || aligned(|block| block.gap_query)
-                        != u64::from(chain.query_end - chain.query_start)
-                {
-                    let reason = format!("rows of chain {} are missing", first.chain);
-                    return Err(table_error(&self.path, reason));
-                }
-                Ok(chain)
-            })
-            .collect()
+                goes_on = false;
+            }
+            goes_on = rows.continues[part.row as usize];
+        }
+        if goes_on
+            || u64::from(chain.reference_start) + t != u64::from(chain.reference_end)
+            || u64::from(chain.query_start) + q != u64::from(chain.query_end)
+        {
+            let reason = format!("rows of chain {} are missing", parts[0].chain);
+            return Err(table_error(&self.path, reason));
+        }
+        Ok(chain)
     }
 }
 
 /// What is needed to make chains of rows.
 struct Rows {
-    chain: Vec<i64>,
-    tile: Vec<i32>,
     continues: Vec<bool>,
     id: Vec<i64>,
     score: Vec<i64>,
-    t_name: Vec<ByteArray>,
-    t_size: Vec<i64>,
-    t_strand: Vec<ByteArray>,
-    t_start: Vec<i64>,
-    t_end: Vec<i64>,
-    q_name: Vec<ByteArray>,
-    q_size: Vec<i64>,
-    q_strand: Vec<ByteArray>,
-    q_start: Vec<i64>,
-    q_end: Vec<i64>,
+    t_name: Names,
+    t_size: Vec<u32>,
+    t_strand: Names,
+    t_start: Vec<u32>,
+    t_end: Vec<u32>,
+    q_name: Names,
+    q_size: Vec<u32>,
+    q_strand: Names,
+    q_start: Vec<u32>,
+    q_end: Vec<u32>,
     lists: Lists,
+}
+
+/// Text of which few values are different.
+struct Names {
+    different: Vec<Vec<u8>>,
+    /// Which of them each row has.
+    rows: Vec<u32>,
+}
+
+impl Names {
+    fn read(group: &Group, column: Column, ranges: &[Range<usize>]) -> Result<Self, ChainError> {
+        let mut numbers: HashMap<Vec<u8>, u32> = HashMap::new();
+        let mut names = Names {
+            different: Vec::new(),
+            rows: Vec::new(),
+        };
+        for name in group.text(column, ranges)? {
+            let number = numbers.get(name.data()).copied().unwrap_or_else(|| {
+                let number = names.different.len() as u32;
+                names.different.push(name.data().to_vec());
+                numbers.insert(name.data().to_vec(), number);
+                number
+            });
+            names.rows.push(number);
+        }
+        Ok(names)
+    }
+
+    fn row(&self, row: usize) -> &[u8] {
+        &self.different[self.rows[row] as usize]
+    }
 }
 
 impl Rows {
     fn read(group: &Group, ranges: &[Range<usize>]) -> Result<Self, ChainError> {
-        let number = |column| group.numbers(column, ranges);
+        let number = |column| group.small_numbers(column, ranges);
+        let text = |column| Names::read(group, column, ranges);
         Ok(Rows {
-            chain: number(Column::Chain)?,
-            tile: group.tiles(ranges)?,
             continues: group.continues(ranges)?,
-            id: number(Column::Id)?,
-            score: number(Column::Score)?,
-            t_name: group.text(Column::TName, ranges)?,
+            id: group.numbers(Column::Id, ranges)?,
+            score: group.numbers(Column::Score, ranges)?,
+            t_name: text(Column::TName)?,
             t_size: number(Column::TSize)?,
-            t_strand: group.text(Column::TStrand, ranges)?,
+            t_strand: text(Column::TStrand)?,
             t_start: number(Column::ChainTStart)?,
             t_end: number(Column::ChainTEnd)?,
-            q_name: group.text(Column::QName, ranges)?,
+            q_name: text(Column::QName)?,
             q_size: number(Column::QSize)?,
-            q_strand: group.text(Column::QStrand, ranges)?,
+            q_strand: text(Column::QStrand)?,
             q_start: number(Column::ChainQStart)?,
             q_end: number(Column::ChainQEnd)?,
             lists: group.lists(ranges)?,
@@ -342,22 +422,22 @@ impl Rows {
 
     /// The chain of a row, without blocks.
     fn header(&self, row: usize) -> OwnedChain {
-        let strand = |text: &ByteArray| match text.data() {
+        let strand = |text: &[u8]| match text {
             b"-" => Strand::Minus,
             _ => Strand::Plus,
         };
         OwnedChain {
             score: self.score[row],
-            reference_name: self.t_name[row].data().to_vec(),
-            reference_size: self.t_size[row] as u32,
-            reference_strand: strand(&self.t_strand[row]),
-            reference_start: self.t_start[row] as u32,
-            reference_end: self.t_end[row] as u32,
-            query_name: self.q_name[row].data().to_vec(),
-            query_size: self.q_size[row] as u32,
-            query_strand: strand(&self.q_strand[row]),
-            query_start: self.q_start[row] as u32,
-            query_end: self.q_end[row] as u32,
+            reference_name: self.t_name.row(row).to_vec(),
+            reference_size: self.t_size[row],
+            reference_strand: strand(self.t_strand.row(row)),
+            reference_start: self.t_start[row],
+            reference_end: self.t_end[row],
+            query_name: self.q_name.row(row).to_vec(),
+            query_size: self.q_size[row],
+            query_strand: strand(self.q_strand.row(row)),
+            query_start: self.q_start[row],
+            query_end: self.q_end[row],
             id: self.id[row] as u64,
             blocks: Vec::new(),
         }
@@ -460,6 +540,18 @@ impl<'a> Group<'a> {
     /// A column of numbers of 64 bits, for the rows in `ranges`.
     pub fn numbers(&self, column: Column, ranges: &[Range<usize>]) -> Result<Vec<i64>, ChainError> {
         self.column::<Int64Type>(column, ranges)
+    }
+
+    /// A column of numbers that fit into 32 bits, as all positions do.
+    fn small_numbers(
+        &self,
+        column: Column,
+        ranges: &[Range<usize>],
+    ) -> Result<Vec<u32>, ChainError> {
+        let numbers = self.numbers(column, ranges)?.into_iter();
+        let numbers = numbers.map(|number| u32::try_from(number).ok());
+        let small: Option<Vec<u32>> = numbers.collect();
+        small.ok_or_else(|| table_error(&self.table.path, "a position is out of range"))
     }
 
     /// The number of the tile of each row.
