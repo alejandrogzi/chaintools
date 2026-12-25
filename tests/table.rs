@@ -561,7 +561,7 @@ fn tables_give_the_text_back_and_answer_like_it() {
             ]
         );
         assert!(
-            dir.error("sql -s store nonsense", None)
+            dir.error("sql -s store --\nnonsense", None)
                 .contains("syntax error")
         );
     }

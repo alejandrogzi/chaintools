@@ -64,6 +64,8 @@ pub struct SqlArgs {
 
     #[arg(
         value_name = "SQL",
+        // It can begin with a comment, which looks like an option.
+        allow_hyphen_values = true,
         help = "The question. If not provided, it is read from standard input. The result of the last statement is written."
     )]
     question: Option<String>,

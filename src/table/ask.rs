@@ -31,6 +31,9 @@ struct Piece {
     place: u32,
 }
 
+/// Rows as ranges, and the pieces of each.
+type RowPieces<'p> = (Vec<Range<usize>>, Vec<&'p [Piece]>);
+
 /// Places, sorted to be looked for in tables.
 pub struct Places<'a> {
     pieces: HashMap<&'a [u8], Vec<Piece>>,
@@ -95,7 +98,7 @@ impl<'a> Places<'a> {
 
     /// The rows of a group that are in tiles with pieces: as ranges, and for each
     /// row in them its pieces.
-    fn rows(&self, group: &Group) -> Result<(Vec<Range<usize>>, Vec<&[Piece]>), ChainError> {
+    fn rows(&self, group: &Group) -> Result<RowPieces<'_>, ChainError> {
         let all = group.all();
         let tiles = group.tiles(&all)?;
         let names = match group.names() {
