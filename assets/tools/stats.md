@@ -39,8 +39,8 @@ chaintools stats --chain file.chain --by-sequence --top 3
 chaintools stats < file.chain
 ```
 
-If `--chain` is omitted, chain data is read from standard input. `.gz` input
-paths are supported when the `gzip` feature is enabled.
+If `--chain` is omitted, chain data is read from standard input. Gzip, BGZF and
+zstd input is recognised by its content.
 
 ## Options
 

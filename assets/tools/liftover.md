@@ -46,10 +46,12 @@ chaintools liftover \
   [--output lifted.bed] \
   [--unmapped unmapped.bed] \
   [--min-match 0.95] \
-  [--multiple]
+  [--multiple] \
+  [--gzip | --compress none|gzip|zstd] \
+  [--compress-level N]
 ```
 
-If `--output` is omitted, output goes to standard output. `--type` is required so no input column is silently ignored; columns beyond the declared width are copied through unlifted and a warning says so.
+If `--output` is omitted, output goes to standard output. `--output` and `--unmapped` are each compressed as their own names say (`.gz`, `.bgz`, `.zst`), and `--compress` overrides both; see [compressed files](../usage/usage.md#compressed-files). `--type` is required so no input column is silently ignored; columns beyond the declared width are copied through unlifted and a warning says so.
 
 ### Positive-strand example
 

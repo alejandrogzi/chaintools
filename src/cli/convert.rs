@@ -1,20 +1,16 @@
 // Copyright (c) 2026 Alejandro Gonzales-Irribarren <alejandrxgzi@gmail.com>
 // Distributed under the terms of the Apache License, Version 2.0.
 
-use std::fs::File;
-use std::io::{BufRead, BufWriter, Write};
+use std::io::{BufRead, Write};
 use std::path::PathBuf;
 
 use chaintools::seq::revcomp::reverse_complement_in_place;
 use chaintools::seq::sequence::{SequenceCache, SequenceResolver};
 use chaintools::{ChainError, OwnedChain, Strand, StreamingReader};
 use clap::{Args, ValueEnum};
-#[cfg(feature = "gzip")]
-use flate2::{Compression, write::GzEncoder};
 
 use super::CliError;
-
-const OUTPUT_BUFFER_CAPACITY: usize = 1024 * 1024;
+use super::output::{CompressArgs, Encoding, Method, open_chains};
 
 /// Command-line arguments for the convert subcommand.
 ///
@@ -68,12 +64,8 @@ pub struct ConvertArgs {
     )]
     output: Option<PathBuf>,
 
-    #[arg(
-        short = 'G',
-        long = "gzip",
-        help = "Compress convert output with gzip. Requires the `gzip` feature."
-    )]
-    gzip: bool,
+    #[command(flatten)]
+    compression: CompressArgs,
 }
 
 /// Conversion targets supported by `chaintools convert`.
@@ -117,7 +109,7 @@ where
     W: Write,
     E: Write,
 {
-    validate_output_args(&args)?;
+    let encoding = output_encoding(&args)?;
     super::ensure_inputs_exist(
         &[("reference", &args.reference), ("query", &args.query)],
         &[("input chain", args.chain.as_deref())],
@@ -141,67 +133,32 @@ where
         args.query.display()
     );
 
-    if let Some(path) = &args.output {
-        let file = File::create(path)?;
-        let writer = BufWriter::with_capacity(OUTPUT_BUFFER_CAPACITY, file);
-        if args.gzip {
-            run_gzip_output(&args, stdin, writer)?;
-        } else {
-            let mut writer = writer;
-            run_to_writer(&args, stdin, &mut writer)?;
-            writer.flush()?;
-        }
-    } else if args.gzip {
-        run_gzip_output(&args, stdin, stdout)?;
-    } else {
-        run_to_writer(&args, stdin, stdout)?;
-        stdout.flush()?;
-    }
-
-    Ok(())
+    encoding.write_to(args.output.as_deref(), stdout, |mut out| {
+        run_to_writer(&args, stdin, &mut out)
+    })
 }
 
-#[cfg(feature = "gzip")]
-fn run_gzip_output<R, W>(args: &ConvertArgs, stdin: &mut R, writer: W) -> Result<(), CliError>
-where
-    R: BufRead,
-    W: Write,
-{
-    let mut writer = GzEncoder::new(writer, Compression::fast());
-    run_to_writer(args, stdin, &mut writer)?;
-    writer.try_finish()?;
-    writer.get_mut().flush()?;
-    Ok(())
-}
-
-#[cfg(not(feature = "gzip"))]
-fn run_gzip_output<R, W>(_args: &ConvertArgs, _stdin: &mut R, _writer: W) -> Result<(), CliError>
-where
-    R: BufRead,
-    W: Write,
-{
-    Err(CliError::Message(
-        "--gzip requires chaintools to be built with the `gzip` feature".to_owned(),
-    ))
-}
-
-fn validate_output_args(args: &ConvertArgs) -> Result<(), CliError> {
-    if args.gzip && args.to == ConvertTarget::Bam {
-        // BAM is block-compressed by its own writer; wrapping it in gzip would
-        // produce a file no BAM reader accepts.
-        return Err(CliError::Message(
-            "--gzip is not supported with --to bam: BAM output is already block-compressed"
-                .to_owned(),
-        ));
+/// How the output is to be written. BAM is compressed by its own writer, so the
+/// name of a BAM file changes nothing and the options for text are errors.
+fn output_encoding(args: &ConvertArgs) -> Result<Encoding, CliError> {
+    if args.to != ConvertTarget::Bam {
+        return args.compression.encoding(args.output.as_deref());
     }
-
-    #[cfg(not(feature = "gzip"))]
-    if args.gzip {
-        return Err(CliError::Message(
-            "--gzip requires chaintools to be built with the `gzip` feature".to_owned(),
-        ));
-    }
-    Ok(())
+    let option = match args.compression {
+        CompressArgs { gzip: true, .. } => "--gzip",
+        CompressArgs {
+            compress: Some(Method::Gzip | Method::Zstd),
+            ..
+        } => "--compress",
+        CompressArgs {
+            compress_level: Some(_),
+            ..
+        } => "--compress-level",
+        _ => return CompressArgs::default().encoding(None),
+    };
+    Err(CliError::Message(format!(
+        "{option} is not supported with --to bam: BAM output is already block-compressed"
+    )))
 }
 
 fn run_to_writer<R, W>(args: &ConvertArgs, stdin: &mut R, writer: &mut W) -> Result<(), CliError>
@@ -508,7 +465,7 @@ where
     F: FnMut(&OwnedChain, usize) -> Result<(), CliError>,
 {
     if let Some(path) = &args.chain {
-        drive_chains(&mut StreamingReader::from_path(path)?, &mut emit)
+        drive_chains(&mut open_chains(path)?, &mut emit)
     } else {
         drive_chains(&mut StreamingReader::new(stdin), &mut emit)
     }
@@ -1111,7 +1068,7 @@ mod tests {
                 query: genomes.query.clone(),
                 chain: None,
                 output: None,
-                gzip: false,
+                compression: CompressArgs::default(),
             },
             &mut stdin,
             &mut stdout,
@@ -1678,7 +1635,7 @@ mod tests {
                 query: genomes.query.clone(),
                 chain: None,
                 output: None,
-                gzip: false,
+                compression: CompressArgs::default(),
             },
             &mut stdin,
             &mut stdout,
@@ -1701,7 +1658,10 @@ mod tests {
                 query: genomes.query.clone(),
                 chain: None,
                 output: None,
-                gzip: true,
+                compression: CompressArgs {
+                    gzip: true,
+                    ..CompressArgs::default()
+                },
             },
             &mut stdin,
             &mut stdout,
@@ -1727,7 +1687,7 @@ mod tests {
                 query: genomes.query.clone(),
                 chain: None,
                 output: None,
-                gzip: false,
+                compression: CompressArgs::default(),
             },
             &mut stdin,
             &mut stdout,
@@ -1750,7 +1710,7 @@ mod tests {
                 query: genomes.query.clone(),
                 chain: None,
                 output: None,
-                gzip: false,
+                compression: CompressArgs::default(),
             },
             &mut stdin,
             &mut stdout,
@@ -1773,7 +1733,7 @@ mod tests {
                 query: genomes.query.clone(),
                 chain: None,
                 output: None,
-                gzip: false,
+                compression: CompressArgs::default(),
             },
             &mut stdin,
             &mut stdout,
@@ -1799,7 +1759,7 @@ mod tests {
                 query: genomes.query.clone(),
                 chain: Some(chain_path.clone()),
                 output: Some(chain_path),
-                gzip: false,
+                compression: CompressArgs::default(),
             },
             &mut stdin,
             &mut stdout,
@@ -1829,7 +1789,7 @@ mod tests {
                 query: genomes.query.clone(),
                 chain: Some(chain_path),
                 output: Some(output_path.clone()),
-                gzip: false,
+                compression: CompressArgs::default(),
             },
             &mut stdin,
             &mut stdout,

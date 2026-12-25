@@ -2,19 +2,22 @@
 // Distributed under the terms of the Apache License, Version 2.0.
 
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufWriter, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use chaintools::io::writer::LineWriter;
 use chaintools::{
-    Block, OwnedChain, StreamItem, StreamingReader, write_chain_dense, write_chain_dense_with_id,
+    Block, OwnedChain, OwnedChainHeader, StreamItem, StreamingReader, write_chain_dense,
+    write_chain_dense_with_id,
 };
-#[cfg(feature = "parallel")]
 use rayon::prelude::ParallelSliceMut;
 
 use super::CliError;
+use super::batch::{for_chains, write_items};
 
 pub(super) const OUTPUT_BUFFER_CAPACITY: usize = 1024 * 1024;
 const MAX_OPEN_RUNS: usize = 128;
@@ -42,7 +45,7 @@ pub(super) enum SortCriterion {
 /// * `InMemory` - All chains fit in memory
 /// * `Runs` - Chains spilled to temporary files and need merge
 pub(super) enum SortedInput {
-    InMemory(Vec<OwnedChain>),
+    InMemory(Records),
     Runs(Vec<TempRun>),
 }
 
@@ -96,6 +99,219 @@ impl Drop for TempRun {
     }
 }
 
+/// Chains as the text that will be written, with what they are sorted by.
+#[derive(Default)]
+pub(super) struct Records {
+    /// Dense text of chains, one after the other.
+    texts: Vec<Vec<u8>>,
+    records: Vec<Record>,
+    /// Names, sizes and strands. Keys hold their places here, and from
+    /// [`Records::sort`] on their ranks instead.
+    sides: Sides,
+}
+
+/// One chain. Equal keys are rare; what they leave open is read from the text.
+#[derive(Clone, Copy)]
+struct Record {
+    keys: [u64; 3],
+    text: u32,
+    start: u32,
+    length: u32,
+    /// The memory that `--max-gb` counts for the chain.
+    cost: u32,
+}
+
+#[derive(Default)]
+struct Sides {
+    places: HashMap<Side, u32>,
+    /// The last one found: neighbours are often the same.
+    last: Option<(Side, u32)>,
+}
+
+/// Name, size and strand of one side of a chain.
+type Side = (Vec<u8>, u32, u8);
+
+impl Sides {
+    fn place(&mut self, name: &[u8], size: u32, strand: u8) -> u32 {
+        if let Some((last, place)) = &self.last
+            && last.0 == name
+            && last.1 == size
+            && last.2 == strand
+        {
+            return *place;
+        }
+        let side = (name.to_vec(), size, strand);
+        let next = self.places.len() as u32;
+        let place = *self.places.entry(side.clone()).or_insert(next);
+        self.last = Some((side, place));
+        place
+    }
+}
+
+/// Which keys begin with a side: the primary one by its name alone, the last one by
+/// all of it.
+const PRIMARY: usize = 0;
+const SIDE: usize = 2;
+
+impl Record {
+    /// Puts something else in place of the sides in the keys.
+    fn change_sides(
+        &mut self,
+        sort_by: SortCriterion,
+        primary: impl Fn(u32) -> u32,
+        side: impl Fn(u32) -> u32,
+    ) {
+        let change = |key: &mut u64, new: &dyn Fn(u32) -> u32| {
+            *key = u64::from(new((*key >> 32) as u32)) << 32 | *key & 0xffff_ffff;
+        };
+        if matches!(sort_by, SortCriterion::Reference | SortCriterion::Query) {
+            change(&mut self.keys[PRIMARY], &primary);
+        }
+        change(&mut self.keys[SIDE], &side);
+    }
+}
+
+impl Records {
+    /// Adds a chain whose text has this place in the first of the texts.
+    fn push(
+        &mut self,
+        chain: &OwnedChainHeader,
+        blocks: &[Block],
+        text: Range<usize>,
+        sort_by: SortCriterion,
+    ) -> Result<(), CliError> {
+        let reference = self.sides.place(
+            &chain.reference_name,
+            chain.reference_size,
+            strand_to_byte(chain.reference_strand),
+        );
+        let from = |side: u32, start: u32| u64::from(side) << 32 | u64::from(start);
+        let reference = from(reference, chain.reference_start);
+        let keys = match sort_by {
+            // The highest score comes first.
+            SortCriterion::Score => [!(chain.score as u64 ^ 1 << 63), chain.id, reference],
+            SortCriterion::Id => [chain.id, 0, reference],
+            SortCriterion::Reference => [reference, chain.id, reference],
+            SortCriterion::Query => {
+                let query = self.sides.place(
+                    &chain.query_name,
+                    chain.query_size,
+                    strand_to_byte(chain.query_strand),
+                );
+                [from(query, chain.query_start), chain.id, reference]
+            }
+        };
+        let short = |n: usize| {
+            u32::try_from(n).map_err(|_| CliError::Message("a chain is too long to sort".into()))
+        };
+        self.records.push(Record {
+            keys,
+            text: 0,
+            start: short(text.start)?,
+            length: short(text.len())?,
+            cost: short(
+                std::mem::size_of::<OwnedChain>()
+                    + chain.reference_name.len()
+                    + chain.query_name.len()
+                    + std::mem::size_of_val(blocks),
+            )?,
+        });
+        Ok(())
+    }
+
+    fn text(&self, record: &Record) -> &[u8] {
+        let start = record.start as usize;
+        &self.texts[record.text as usize][start..start + record.length as usize]
+    }
+
+    fn header(&self, record: &Record) -> Result<OwnedChainHeader, CliError> {
+        let header = StreamingReader::new(self.text(record)).next_header()?;
+        Ok(header.expect("the text of a chain begins with its header"))
+    }
+
+    fn sort(&mut self, sort_by: SortCriterion) {
+        // Ranks in place of places: of the names, and of the sides as a whole.
+        let mut sides: Vec<(&Side, u32)> = self.sides.places.iter().map(|(s, &p)| (s, p)).collect();
+        sides.sort_unstable();
+        let mut ranks = vec![(0, 0); sides.len()];
+        let mut name = 0;
+        for (rank, &(side, place)) in sides.iter().enumerate() {
+            if rank > 0 && sides[rank - 1].0.0 != side.0 {
+                name += 1;
+            }
+            ranks[place as usize] = (name, rank as u32);
+        }
+        for record in &mut self.records {
+            record.change_sides(
+                sort_by,
+                |place| ranks[place as usize].0,
+                |place| ranks[place as usize].1,
+            );
+        }
+
+        let mut records = std::mem::take(&mut self.records);
+        let chain = |record: &Record| {
+            let chain = StreamingReader::new(self.text(record)).next_chain();
+            chain.ok().flatten().expect("the text is a chain")
+        };
+        records.par_sort_unstable_by(|a, b| {
+            a.keys
+                .cmp(&b.keys)
+                .then_with(|| match self.text(a) == self.text(b) {
+                    true => Ordering::Equal,
+                    false => compare_chains(&chain(a), &chain(b), sort_by),
+                })
+        });
+        self.records = records;
+    }
+
+    /// Writes the chains as they are sorted, with ids from 1 on if `rename` is set.
+    fn write<W: Write>(&self, writer: &mut W, rename: bool) -> Result<(), CliError> {
+        write_items(
+            self.records.len(),
+            |n| self.records[n].length as usize,
+            |n, out| {
+                let text = self.text(&self.records[n]);
+                if rename {
+                    write_with_id(out, text, n as u64 + 1);
+                } else {
+                    out.extend_from_slice(text);
+                }
+            },
+            writer,
+        )
+    }
+
+    /// Calls `before` with the place in the output and the header of every chain that
+    /// [`Records::write`] writes.
+    pub(super) fn places(
+        &self,
+        mut place: u64,
+        rename: bool,
+        mut before: impl FnMut(u64, &OwnedChainHeader) -> Result<(), CliError>,
+    ) -> Result<(), CliError> {
+        let digits = |id: u64| u64::from(id.checked_ilog10().unwrap_or(0));
+        for (n, record) in (1..).zip(&self.records) {
+            let header = self.header(record)?;
+            before(place, &header)?;
+            place += u64::from(record.length);
+            if rename {
+                place = place + digits(n) - digits(header.id);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Copies the text of a chain, with another id at the end of the header.
+fn write_with_id(out: &mut Vec<u8>, text: &[u8], id: u64) {
+    let line = memchr::memchr(b'\n', text).unwrap_or(text.len());
+    let own = memchr::memrchr(b' ', &text[..line]).map_or(line, |space| space + 1);
+    out.extend_from_slice(&text[..own]);
+    out.extend_from_slice(id.to_string().as_bytes());
+    out.extend_from_slice(&text[line..]);
+}
+
 /// Accumulates chains and manages sorting with optional spilling.
 ///
 /// Handles in-memory sorting when data fits, and manages temporary file
@@ -119,11 +335,10 @@ pub(super) struct SortAccumulator<'a> {
     sort_by: SortCriterion,
     max_in_memory_bytes: u64,
     temp_dir: &'a Path,
-    next_generated_id: u64,
     metadata: Vec<Vec<u8>>,
     dedup_metadata: bool,
     seen_metadata: HashSet<Vec<u8>>,
-    records: Vec<OwnedChain>,
+    records: Records,
     runs: Vec<TempRun>,
     chunk_bytes: u64,
     next_temp_id: u64,
@@ -131,7 +346,57 @@ pub(super) struct SortAccumulator<'a> {
     runs_spilled: u64,
 }
 
+/// Reads all chains and metadata lines of a reader. Those before an error are
+/// collected as well.
+fn collect_chains(
+    reader: &mut StreamingReader<&[u8]>,
+    text: &mut Vec<u8>,
+    collected: &mut Collected,
+    sort_by: SortCriterion,
+) -> Result<(), CliError> {
+    let mut line = LineWriter::new(text);
+    let done = collect_lines(reader, &mut line, collected, sort_by);
+    line.finish()?;
+    collected.records.texts.push(std::mem::take(text));
+    done
+}
+
+fn collect_lines(
+    reader: &mut StreamingReader<&[u8]>,
+    line: &mut LineWriter<Vec<u8>>,
+    collected: &mut Collected,
+    sort_by: SortCriterion,
+) -> Result<(), CliError> {
+    let mut blocks = Vec::new();
+    while let Some(item) = reader.next_item()? {
+        match item {
+            StreamItem::MetaLine(meta) => collected.metadata.push(meta),
+            StreamItem::Header(header) => {
+                reader.read_blocks_into(header.offset, &mut blocks)?;
+                let start = line.written();
+                line.header(&header, header.id)?;
+                line.blocks(&blocks)?;
+                collected
+                    .records
+                    .push(&header, &blocks, start..line.written(), sort_by)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What is collected from one piece of the input.
+#[derive(Default)]
+struct Collected {
+    metadata: Vec<Vec<u8>>,
+    records: Records,
+}
+
 impl<'a> SortAccumulator<'a> {
+    /// Creates an accumulator that sorts by `sort_by` and writes sorted runs to
+    /// `temp_dir` whenever the chains take `max_in_memory_bytes`.
+    ///
+    /// With `dedup_metadata`, metadata lines that are the same are kept once.
     pub(super) fn new(
         sort_by: SortCriterion,
         max_in_memory_bytes: u64,
@@ -142,11 +407,10 @@ impl<'a> SortAccumulator<'a> {
             sort_by,
             max_in_memory_bytes,
             temp_dir,
-            next_generated_id: 1,
             metadata: Vec::new(),
             dedup_metadata,
             seen_metadata: HashSet::new(),
-            records: Vec::new(),
+            records: Records::default(),
             runs: Vec::new(),
             chunk_bytes: 0,
             next_temp_id: 0,
@@ -155,72 +419,107 @@ impl<'a> SortAccumulator<'a> {
         }
     }
 
-    pub(super) fn push_stream<R: BufRead>(
+    /// Reads all chains of the inputs, or of `stdin` if there are none.
+    pub(super) fn collect<R: BufRead>(
         &mut self,
-        reader: &mut StreamingReader<R>,
+        inputs: &[PathBuf],
+        stdin: &mut R,
     ) -> Result<(), CliError> {
-        reader.set_next_generated_id(self.next_generated_id);
+        let sort_by = self.sort_by;
+        for_chains(
+            inputs,
+            stdin,
+            &mut io::sink(),
+            |input| log::debug!("reading {input}"),
+            |reader, text, tally: &mut Collected| collect_chains(reader, text, tally, sort_by),
+            |tally| self.add(tally),
+        )
+    }
 
-        while let Some(item) = reader.next_item()? {
-            match item {
-                StreamItem::MetaLine(line) => {
-                    // Drop metadata lines already collected (e.g. identical
-                    // headers from previously split files). The set is keyed on
-                    // the raw bytes, so the comparison stays at the byte level.
-                    if !self.dedup_metadata || self.seen_metadata.insert(line.clone()) {
-                        self.metadata.push(line);
-                    }
-                }
-                StreamItem::Header(header) => {
-                    let blocks = reader.read_blocks(header.offset)?;
-                    let chain = header.into_chain(blocks);
-                    self.chunk_bytes = self
-                        .chunk_bytes
-                        .saturating_add(estimate_chain_bytes(&chain));
-                    self.records.push(chain);
-                    self.chains_pushed += 1;
-
-                    if self.chunk_bytes >= self.max_in_memory_bytes && !self.records.is_empty() {
-                        let spilled = self.records.len();
-                        self.runs.push(spill_records_to_run(
-                            &mut self.records,
-                            self.sort_by,
-                            self.temp_dir,
-                            &mut self.next_temp_id,
-                        )?);
-                        self.runs_spilled += 1;
-                        log::debug!(
-                            "spilled sorted run #{} ({spilled} chains; memory budget exceeded)",
-                            self.runs_spilled
-                        );
-                        self.chunk_bytes = 0;
-                    }
-                }
+    fn add(&mut self, tally: Collected) -> Result<(), CliError> {
+        for line in tally.metadata {
+            // Drop metadata lines already collected (e.g. identical headers from
+            // previously split files). The set is keyed on the raw bytes, so the
+            // comparison stays at the byte level.
+            if !self.dedup_metadata || self.seen_metadata.insert(line.clone()) {
+                self.metadata.push(line);
             }
         }
 
-        self.next_generated_id = reader.next_generated_id();
+        let Records {
+            texts,
+            mut records,
+            sides,
+        } = tally.records;
+        self.chains_pushed += records.len() as u64;
+        let mut places = vec![0; sides.places.len()];
+        for ((name, size, strand), place) in &sides.places {
+            places[*place as usize] = self.records.sides.place(name, *size, *strand);
+        }
+        let place = |own: u32| places[own as usize];
+        for record in &mut records {
+            record.change_sides(self.sort_by, place, place);
+        }
+
+        // Chains go to a run on disk as soon as they take the memory they may.
+        let mut text = Some(texts);
+        let mut rest = records.as_mut_slice();
+        while !rest.is_empty() {
+            let mut fitting = 0;
+            while fitting < rest.len() && self.chunk_bytes < self.max_in_memory_bytes {
+                self.chunk_bytes = self
+                    .chunk_bytes
+                    .saturating_add(u64::from(rest[fitting].cost));
+                fitting += 1;
+            }
+            let (now, later) = rest.split_at_mut(fitting);
+            if let Some(text) = text.take() {
+                self.records.texts.extend(text);
+            }
+            let number = self.records.texts.len() as u32 - 1;
+            now.iter_mut().for_each(|record| record.text = number);
+            self.records.records.extend_from_slice(now);
+            rest = later;
+            if self.chunk_bytes >= self.max_in_memory_bytes {
+                self.spill()?;
+                log::debug!(
+                    "spilled sorted run #{} (memory budget exceeded)",
+                    self.runs_spilled
+                );
+                // What is left of this piece needs its text still.
+                let last = self.records.texts.pop();
+                self.records.texts.clear();
+                self.records.texts.extend(last);
+            }
+        }
         Ok(())
     }
 
+    /// Writes the chains in memory to a sorted run.
+    fn spill(&mut self) -> Result<(), CliError> {
+        self.records.sort(self.sort_by);
+        let (run, mut file) = TempRun::create(self.temp_dir, "run", &mut self.next_temp_id)?;
+        self.records.write(&mut file, false)?;
+        self.records.records.clear();
+        self.runs.push(run);
+        self.runs_spilled += 1;
+        self.chunk_bytes = 0;
+        Ok(())
+    }
+
+    /// Sorts what was collected; returns the metadata lines and the chains.
     pub(super) fn finish(mut self) -> Result<(Vec<Vec<u8>>, SortedInput), CliError> {
+        let left = self.records.records.len();
         if self.runs.is_empty() {
-            log::debug!("sort path: in-memory ({} chains)", self.records.len());
-            sort_records(&mut self.records, self.sort_by);
+            log::debug!("sort path: in-memory ({left} chains)");
+            self.records.sort(self.sort_by);
             return Ok((self.metadata, SortedInput::InMemory(self.records)));
         }
 
-        if !self.records.is_empty() {
-            let spilled = self.records.len();
-            self.runs.push(spill_records_to_run(
-                &mut self.records,
-                self.sort_by,
-                self.temp_dir,
-                &mut self.next_temp_id,
-            )?);
-            self.runs_spilled += 1;
+        if left > 0 {
+            self.spill()?;
             log::debug!(
-                "spilled final sorted run #{} ({spilled} chains)",
+                "spilled final sorted run #{} ({left} chains)",
                 self.runs_spilled
             );
         }
@@ -271,16 +570,7 @@ pub(super) fn emit_sorted_chains<W: Write>(
 ) -> Result<(), CliError> {
     let mut next_id: u64 = 1;
     match sorted {
-        SortedInput::InMemory(records) => {
-            for chain in &records {
-                if rename {
-                    write_chain_dense_with_id(writer, chain, next_id)?;
-                    next_id += 1;
-                } else {
-                    write_chain_dense(writer, chain)?;
-                }
-            }
-        }
+        SortedInput::InMemory(records) => records.write(writer, rename)?,
         SortedInput::Runs(runs) => {
             with_merged_runs(&runs, sort_by, |chain| {
                 if rename {
@@ -441,38 +731,6 @@ fn reduce_runs(
     Ok(runs)
 }
 
-/// Spills records to a temporary run file.
-///
-/// Sorts the records, writes them to a temporary file, and returns the TempRun handle.
-///
-/// # Arguments
-///
-/// * `records` - Vector of chains to write
-/// * `sort_by` - Sort criterion for ordering
-/// * `temp_dir` - Directory for temporary files
-/// * `next_temp_id` - Counter for generating unique temp file names
-///
-/// # Output
-///
-/// Returns `Ok(TempRun)` with the temporary run file handle
-fn spill_records_to_run(
-    records: &mut Vec<OwnedChain>,
-    sort_by: SortCriterion,
-    temp_dir: &Path,
-    next_temp_id: &mut u64,
-) -> Result<TempRun, CliError> {
-    let mut chunk = std::mem::take(records);
-    sort_records(&mut chunk, sort_by);
-
-    let (run, file) = TempRun::create(temp_dir, "run", next_temp_id)?;
-    let mut writer = BufWriter::with_capacity(OUTPUT_BUFFER_CAPACITY, file);
-    for chain in &chunk {
-        write_chain_dense(&mut writer, chain)?;
-    }
-    writer.flush()?;
-    Ok(run)
-}
-
 /// Writes merged runs to a plain text output file.
 ///
 /// Merges multiple runs using heap-based k-way merge and writes sorted chains.
@@ -496,59 +754,6 @@ fn write_merged_runs_to_plain<W: Write>(
     })?;
     writer.flush()?;
     Ok(())
-}
-
-/// Estimates memory usage for a chain in bytes.
-///
-/// Calculates approximate memory footprint including the chain struct, names, and blocks.
-///
-/// # Arguments
-///
-/// * `chain` - The chain to estimate
-///
-/// # Output
-///
-/// Returns estimated byte size
-fn estimate_chain_bytes(chain: &OwnedChain) -> u64 {
-    (std::mem::size_of::<OwnedChain>()
-        + chain.reference_name.len()
-        + chain.query_name.len()
-        + chain.blocks.len() * std::mem::size_of::<Block>()) as u64
-}
-
-/// Sorts records using parallel sorting.
-///
-/// Uses Rayon's parallel sort for high-performance sorting when the parallel feature is enabled.
-///
-/// # Arguments
-///
-/// * `records` - Mutable slice of chains to sort
-/// * `sort_by` - Sort criterion
-///
-/// # Examples
-///
-/// ```ignore
-/// use chaintools::cli::sort_core::{sort_records, SortCriterion};
-///
-/// let mut chains = vec![chain1, chain2, chain3];
-/// sort_records(&mut chains, SortCriterion::Score);
-/// ```
-#[cfg(feature = "parallel")]
-fn sort_records(records: &mut [OwnedChain], sort_by: SortCriterion) {
-    records.par_sort_unstable_by(|a, b| compare_chains(a, b, sort_by));
-}
-
-#[cfg(not(feature = "parallel"))]
-/// Sorts records using sequential sorting.
-///
-/// Uses standard sequential sort when the parallel feature is not enabled.
-///
-/// # Arguments
-///
-/// * `records` - Mutable slice of chains to sort
-/// * `sort_by` - Sort criterion
-fn sort_records(records: &mut [OwnedChain], sort_by: SortCriterion) {
-    records.sort_unstable_by(|a, b| compare_chains(a, b, sort_by));
 }
 
 /// Compares chains by score, with tie-breakers.

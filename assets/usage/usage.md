@@ -10,8 +10,8 @@
   </span>
 
   <p align="center">
-    <a href="https://img.shields.io/badge/version-0.0.14-green" target="_blank">
-      <img alt="Version Badge" src="https://img.shields.io/badge/version-0.0.14-green">
+    <a href="https://img.shields.io/badge/version-0.0.15-green" target="_blank">
+      <img alt="Version Badge" src="https://img.shields.io/badge/version-0.0.15-green">
     </a>
     <a href="https://crates.io/crates/chaintools" target="_blank">
       <img alt="Crates.io Version" src="https://img.shields.io/crates/v/chaintools">
@@ -36,7 +36,7 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-chaintools = { version = "0.0.14", features = ["mmap", "gzip", "parallel"] }
+chaintools = { version = "0.0.15", features = ["mmap", "gzip", "zstd", "parallel"] }
 ```
 
 ### Features
@@ -46,7 +46,7 @@ chaintools = { version = "0.0.14", features = ["mmap", "gzip", "parallel"] }
 - **Parallel processing**: Multi-threaded parsing with the `rayon` feature
 - **Streaming**: Low-memory streaming parser suitable for stdin and pipes
 - **Indexing**: Random access to individual chains with the `index` feature
-- **Compression**: Built-in gzip support with the `gzip` feature
+- **Compression**: BGZF and gzip with the `gzip` feature, zstd with the `zstd` feature, both on several threads; each builds a C library (libdeflate, zstd) and needs a C compiler
 - **Feature-gated dependencies**: Minimal footprint by enabling only needed features
 
 ## Usage
@@ -68,6 +68,46 @@ chaintools coverage \
 Available features are `cds`, `exon`, `intron`, and `utr`. Use the global
 `--threads` option to control parallel work. See the
 [coverage tool guide](../tools/coverage.md) for input semantics and output.
+
+### Compressed Files
+
+Every command that writes text compresses it as the name of the output says:
+
+| output name | format |
+|:---|:---|
+| `.gz`, `.bgz` | BGZF, which every gzip reader understands, and `bgzip` and `tabix` too |
+| `.zst` | zstd with a seek table: faster to write and to read |
+| anything else, standard output | plain text |
+
+```bash
+chaintools sort --chain in.chain.gz --out-chain sorted.chain.zst
+chaintools filter --chain in.chain --min-score 5000 --compress gzip > out.chain.gz
+```
+
+- `--compress none|gzip|zstd` overrides the name; standard output and `split`
+  need it to compress at all. `--gzip` is short for `--compress gzip`.
+- `--compress-level <N>`: 1 to 12 for gzip (default 6), 1 to 19 for zstd
+  (default 1).
+- `--threads <N>` sets how many threads work on the chains and how many
+  compress. The output does not depend on it.
+- Inputs are recognised by their first bytes, not by their names, also on
+  standard input. A damaged or cut-off file is an error.
+- If a command fails, the compressed output holds the text written so far and is
+  then cut off, so that `gzip -t` and `zstd -t` refuse it.
+
+The library offers the same: every reader opens compressed files, and
+`chaintools::io::pack` has the writer.
+
+```rust
+use chaintools::io::pack::{Format, Packer};
+use std::io::Write;
+
+let format = Format::of_name("out.chain.zst".as_ref());
+let mut out = Packer::new(std::fs::File::create("out.chain.zst")?, format, 1, 8)?;
+out.write_all(b"chain 1 chr1 10 + 0 5 chr2 10 + 0 5 1\n5\n\n")?;
+out.finish()?; // without this the file has no end, and reading it is an error
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
 
 ### Basic File Reading
 

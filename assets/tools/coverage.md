@@ -56,8 +56,11 @@ coverage is combined; duplicate and overlapping mappings count each base once.
 - `--feature cds|exon|intron|utr`: required feature universe.
 - `--threads <N>` / `-t`: global worker count; defaults to available CPUs.
 
-`.gz` chain and annotation paths are supported when chaintools is built with
-the `gzip` feature. `cargo install --all-features chaintools` enables it.
+Gzip, BGZF and zstd chains and annotations are recognised by their content when
+chaintools is built with the `gzip` and `zstd` features. An annotation that is
+compressed or comes from a pipe is unpacked into the folder for temporary files
+(`TMPDIR`) first.
+`cargo install --all-features chaintools` enables them.
 
 ## Annotation semantics
 

@@ -35,7 +35,7 @@ no `--chain` argument is provided.
 
 - `--chain <PATH>`: read a chain file. May be repeated.
 - No `--chain`: read chain data from standard input.
-- `.gz` input paths are supported when the `gzip` feature is enabled.
+- Gzip, BGZF and zstd input is recognised by its content, whatever its name.
 
 ## Output
 
@@ -43,8 +43,11 @@ Matching chains are written to standard output in UCSC chain format.
 
 - `--out-chain <PATH>`: write matching chains to this path instead of standard
   output.
-- `--gzip`: gzip-compress the output. Output is uncompressed unless this option
-  is present. Requires the `gzip` feature.
+- Compression follows the output name: `.gz` and `.bgz` are written as BGZF,
+  `.zst` as zstd, anything else as plain text. `--compress none|gzip|zstd`
+  overrides the name, `--gzip` is short for `--compress gzip`, and
+  `--compress-level <N>` sets the level. See
+  [compressed files](../usage/usage.md#compressed-files).
 - `--output-format dense`: default chain format.
 - `--output-format long`: UCSC long chain format.
 - `--merge-zero-gaps`: merge zero-length gaps before filtering and report the
@@ -91,8 +94,8 @@ Matching chains are written to standard output in UCSC chain format.
 - Output can be redirected with `--out-chain <PATH>` instead of shell
   redirection.
 - `--out-chain` is rejected when it exactly matches an input `--chain` path.
-- Output gzip compression is explicit with `--gzip`; a `.gz` output path alone
-  does not enable compression.
+- Output is compressed when its name ends in `.gz`, `.bgz` or `.zst`, or with
+  `--compress`.
 - Arguments use descriptive chaintools names rather than UCSC flag names.
 - Disabled filters are represented by omitted options, not sentinel defaults
   such as `-2147483647`.

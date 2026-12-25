@@ -1,17 +1,11 @@
 // Copyright (c) 2026 Alejandro Gonzales-Irribarren <alejandrxgzi@gmail.com>
 // Distributed under the terms of the Apache License, Version 2.0.
 
-#[cfg(feature = "gzip")]
-use std::io::BufReader;
-#[cfg(any(feature = "gzip", not(feature = "mmap")))]
-use std::io::Read;
 use std::marker::PhantomData;
 use std::path::Path;
 use std::sync::Arc;
 
-#[cfg(not(feature = "gzip"))]
-use crate::io::storage::gzip_feature_error;
-use crate::io::storage::{ByteSlice, SharedBytes, is_gz_path};
+use crate::io::storage::{ByteSlice, SharedBytes, default_threads};
 use crate::model::block::{Block, BlockSlice};
 use crate::model::chain::Chain;
 use crate::model::error::ChainError;
@@ -19,9 +13,6 @@ use crate::parser::parse_chains_sequential;
 
 #[cfg(feature = "parallel")]
 use crate::parser::parse_chains_parallel;
-
-#[cfg(feature = "gzip")]
-use flate2::read::MultiGzDecoder;
 
 #[cfg(feature = "mmap")]
 use memmap2::MmapOptions;
@@ -102,12 +93,12 @@ impl<'a> Iterator for MetadataIter<'a> {
 impl Reader<Chain> {
     /// Load a chain file from a path. Uses mmap when available, falls back to owned buffer.
     ///
-    /// Automatically detects gzip files and decompresses them when the gzip feature
-    /// is enabled. Prefers memory mapping for performance when available.
+    /// Compressed files are known by their first bytes and unpacked when the `gzip` or
+    /// `zstd` feature is enabled. Prefers memory mapping for performance when available.
     ///
     /// # Arguments
     ///
-    /// * `path` - Path to the chain file (plain text or gzip compressed)
+    /// * `path` - Path to the chain file (plain text, gzip, BGZF or zstd)
     ///
     /// # Output
     ///
@@ -128,34 +119,8 @@ impl Reader<Chain> {
     /// println!("Loaded {} chains", reader.len());
     /// ```
     pub fn from_path<P: AsRef<Path>>(path: P) -> Result<Self, ChainError> {
-        let path = path.as_ref();
-        if is_gz_path(path) {
-            #[cfg(feature = "gzip")]
-            {
-                let file = std::fs::File::open(path)?;
-                let reader = BufReader::new(file);
-                let mut decoder = MultiGzDecoder::new(reader);
-                let mut buffer = Vec::new();
-                decoder.read_to_end(&mut buffer)?;
-                return Self::from_owned_bytes(buffer);
-            }
-            #[cfg(not(feature = "gzip"))]
-            {
-                return Err(gzip_feature_error());
-            }
-        }
-
-        #[cfg(feature = "mmap")]
-        {
-            Self::from_mmap(path)
-        }
-
-        #[cfg(not(feature = "mmap"))]
-        {
-            let mut data = Vec::new();
-            std::fs::File::open(path)?.read_to_end(&mut data)?;
-            Self::from_owned_bytes(data)
-        }
+        let (_, bytes) = SharedBytes::from_path(path, default_threads())?;
+        Self::build(bytes, ParseStrategy::Sequential)
     }
 
     /// Load a chain file using memory mapping (requires `mmap` feature).
@@ -193,12 +158,12 @@ impl Reader<Chain> {
 
     /// Same as [`from_path`] but always parses in parallel (requires `parallel` feature).
     ///
-    /// Uses multiple threads to parse large files faster. Automatically detects
-    /// gzip files and decompresses them when the gzip feature is enabled.
+    /// Uses multiple threads to parse large files faster. Compressed files are known
+    /// by their first bytes and unpacked when the `gzip` or `zstd` feature is enabled.
     ///
     /// # Arguments
     ///
-    /// * `path` - Path to the chain file (plain text or gzip compressed)
+    /// * `path` - Path to the chain file (plain text, gzip, BGZF or zstd)
     ///
     /// # Output
     ///
@@ -217,36 +182,8 @@ impl Reader<Chain> {
     /// ```
     #[cfg(feature = "parallel")]
     pub fn from_path_parallel<P: AsRef<Path>>(path: P) -> Result<Self, ChainError> {
-        let path = path.as_ref();
-        if is_gz_path(path) {
-            #[cfg(feature = "gzip")]
-            {
-                let file = std::fs::File::open(path)?;
-                let reader = BufReader::new(file);
-                let mut decoder = MultiGzDecoder::new(reader);
-                let mut buffer = Vec::new();
-                decoder.read_to_end(&mut buffer)?;
-                return Self::from_owned_bytes_parallel(buffer);
-            }
-            #[cfg(not(feature = "gzip"))]
-            {
-                return Err(gzip_feature_error());
-            }
-        }
-
-        #[cfg(feature = "mmap")]
-        {
-            let file = std::fs::File::open(path)?;
-            let mmap = unsafe { MmapOptions::new().map(&file)? };
-            Self::build(SharedBytes::from_mmap(mmap), ParseStrategy::Parallel)
-        }
-
-        #[cfg(not(feature = "mmap"))]
-        {
-            let mut data = Vec::new();
-            std::fs::File::open(path)?.read_to_end(&mut data)?;
-            Self::from_owned_bytes_parallel(data)
-        }
+        let (_, bytes) = SharedBytes::from_path(path, rayon::current_num_threads())?;
+        Self::build(bytes, ParseStrategy::Parallel)
     }
 
     /// Construct from an owned buffer (no mmap).

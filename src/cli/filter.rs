@@ -2,18 +2,18 @@
 // Distributed under the terms of the Apache License, Version 2.0.
 
 use std::collections::HashSet;
-use std::fs::File;
-use std::io::{BufRead, BufWriter, Write};
+use std::io::{BufRead, Write};
 use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::str::FromStr;
 
+use chaintools::io::writer::LineWriter;
 use chaintools::{Block, ChainError, OwnedChainHeader, Strand, StreamingReader};
 use clap::{Args, ValueEnum};
-#[cfg(feature = "gzip")]
-use flate2::{Compression, write::GzEncoder};
 
 use super::CliError;
+use super::batch::for_chains;
+use super::output::CompressArgs;
 
 /// Command-line arguments for the filter subcommand.
 ///
@@ -45,12 +45,8 @@ pub struct FilterArgs {
     )]
     out_chain: Option<PathBuf>,
 
-    #[arg(
-        short = 'G',
-        long = "gzip",
-        help = "Compress filtered chain output with gzip. Requires the `gzip` feature."
-    )]
-    gzip: bool,
+    #[command(flatten)]
+    compression: CompressArgs,
 
     #[arg(
         short = 'Q',
@@ -391,55 +387,12 @@ where
     E: Write,
 {
     log::info!("Started filtering chains");
-    validate_output_args(&args)?;
+    validate_output_path(&args)?;
+    let encoding = args.compression.encoding(args.out_chain.as_deref())?;
 
-    if let Some(path) = &args.out_chain {
-        let file = File::create(path)?;
-        let writer = BufWriter::with_capacity(1024 * 1024, file);
-        if args.gzip {
-            run_gzip_output(&args, stdin, writer, stderr)?;
-        } else {
-            let mut writer = writer;
-            run_to_writer(&args, stdin, &mut writer, stderr)?;
-            writer.flush()?;
-        }
-    } else if args.gzip {
-        run_gzip_output(&args, stdin, stdout, stderr)?;
-    } else {
-        run_to_writer(&args, stdin, stdout, stderr)?;
-    }
-
-    Ok(())
-}
-
-/// Validates output arguments for filter command.
-///
-/// Checks that gzip output is only used when the gzip feature is enabled.
-///
-/// # Arguments
-///
-/// * `args` - Filter command arguments
-///
-/// # Output
-///
-/// Returns `Ok(())` if valid or `Err(CliError)` if invalid
-#[cfg(feature = "gzip")]
-fn validate_output_args(args: &FilterArgs) -> Result<(), CliError> {
-    validate_output_path(args)
-}
-
-#[cfg(not(feature = "gzip"))]
-/// Validates output arguments for filter command.
-///
-/// Returns an error if gzip is requested but the gzip feature is not enabled.
-fn validate_output_args(args: &FilterArgs) -> Result<(), CliError> {
-    validate_output_path(args)?;
-    if args.gzip {
-        return Err(CliError::Message(
-            "--gzip requires chaintools to be built with the `gzip` feature".to_owned(),
-        ));
-    }
-    Ok(())
+    encoding.write_to(args.out_chain.as_deref(), stdout, |mut out| {
+        run_to_writer(&args, stdin, &mut out, stderr)
+    })
 }
 
 /// Validates that output path differs from input paths.
@@ -454,46 +407,6 @@ fn validate_output_path(args: &FilterArgs) -> Result<(), CliError> {
     Ok(())
 }
 
-#[cfg(feature = "gzip")]
-/// Writes filtered chains with gzip compression.
-///
-/// Wraps the output writer in a gzip encoder for compressed output.
-fn run_gzip_output<R, W, E>(
-    args: &FilterArgs,
-    stdin: &mut R,
-    writer: W,
-    stderr: &mut E,
-) -> Result<(), CliError>
-where
-    R: BufRead,
-    W: Write,
-    E: Write,
-{
-    let mut writer = GzEncoder::new(writer, Compression::fast());
-    run_to_writer(args, stdin, &mut writer, stderr)?;
-    writer.try_finish()?;
-    writer.get_mut().flush()?;
-    Ok(())
-}
-
-#[cfg(not(feature = "gzip"))]
-/// Writes filtered chains with gzip compression (disabled without gzip feature).
-fn run_gzip_output<R, W, E>(
-    _args: &FilterArgs,
-    _stdin: &mut R,
-    _writer: W,
-    _stderr: &mut E,
-) -> Result<(), CliError>
-where
-    R: BufRead,
-    W: Write,
-    E: Write,
-{
-    Err(CliError::Message(
-        "--gzip requires chaintools to be built with the `gzip` feature".to_owned(),
-    ))
-}
-
 /// Routes to appropriate writer and processes input.
 fn run_to_writer<R, W, E>(
     args: &FilterArgs,
@@ -506,38 +419,30 @@ where
     W: Write,
     E: Write,
 {
-    let mut zero_gap_merge_count = 0usize;
-    let mut next_generated_id = 1u64;
     let mut stats = FilterStats::default();
-
-    if args.chains.is_empty() {
-        log::debug!("filtering <stdin>");
-        let mut reader = StreamingReader::new(stdin);
-        process_reader(
-            args,
-            &mut reader,
-            stdout,
-            &mut next_generated_id,
-            &mut zero_gap_merge_count,
-            &mut stats,
-        )?;
-    } else {
-        for input in &args.chains {
-            log::debug!("filtering {}", input.display());
-            let mut reader = StreamingReader::from_path(input)?;
-            process_reader(
-                args,
-                &mut reader,
-                stdout,
-                &mut next_generated_id,
-                &mut zero_gap_merge_count,
-                &mut stats,
-            )?;
-        }
-    }
+    for_chains(
+        &args.chains,
+        stdin,
+        stdout,
+        |input| log::debug!("filtering {input}"),
+        |reader, out, tally| process_reader(args, reader, out, tally),
+        |tally: FilterStats| {
+            for (id, score) in tally.negative {
+                log::warn!("chain id {id} has negative score {score}");
+            }
+            stats.read += tally.read;
+            stats.passed += tally.passed;
+            stats.zero_gap_merges += tally.zero_gap_merges;
+            Ok(())
+        },
+    )?;
 
     if args.zero_gap {
-        writeln!(stderr, "{zero_gap_merge_count} zero length gaps eliminated")?;
+        writeln!(
+            stderr,
+            "{} zero length gaps eliminated",
+            stats.zero_gap_merges
+        )?;
     }
 
     let files = if args.chains.is_empty() {
@@ -552,7 +457,7 @@ where
             ("read", stats.read),
             ("written", stats.passed),
             ("dropped", stats.read - stats.passed),
-            ("zero_gap_merges", zero_gap_merge_count as u64),
+            ("zero_gap_merges", stats.zero_gap_merges as u64),
         ],
     );
     Ok(())
@@ -563,6 +468,9 @@ where
 struct FilterStats {
     read: u64,
     passed: u64,
+    zero_gap_merges: usize,
+    /// Id and score of chains to warn about.
+    negative: Vec<(u64, i64)>,
 }
 
 /// Processes chains from a streaming reader.
@@ -570,18 +478,21 @@ fn process_reader<R, W>(
     args: &FilterArgs,
     reader: &mut StreamingReader<R>,
     stdout: &mut W,
-    next_generated_id: &mut u64,
-    zero_gap_merge_count: &mut usize,
     stats: &mut FilterStats,
 ) -> Result<(), CliError>
 where
     R: BufRead,
     W: Write,
 {
-    reader.set_next_generated_id(*next_generated_id);
-    while let Some(header) = reader.next_header()? {
+    let mut blocks = Vec::new();
+    let mut out = LineWriter::new(stdout);
+    while let Some(mut header) = reader.next_header()? {
+        // Written chains always have their target on `+`.
+        header.reference_strand = Strand::Plus;
         stats.read += 1;
-        reserve_negative_score_warning(&header);
+        if header.score < 0 {
+            stats.negative.push((header.id, header.score));
+        }
         validate_header(&header)?;
 
         let passes_header = passes_header_filters(args, &header);
@@ -590,39 +501,32 @@ where
             continue;
         }
 
-        let blocks = reader.read_blocks(header.offset)?;
+        reader.read_blocks_into(header.offset, &mut blocks)?;
         if args.zero_gap || (passes_header && args.output_format == OutputFormat::Long) {
             let mut absolute = absolute_blocks(&header, &blocks);
             validate_block_span(&header, &absolute)?;
             if args.zero_gap {
-                *zero_gap_merge_count += merge_adjacent_blocks_ucsc(&mut absolute);
+                stats.zero_gap_merges += merge_adjacent_blocks_ucsc(&mut absolute);
             }
             if passes_header && passes_block_filters_absolute(args, &absolute) {
-                write_chain_absolute(stdout, &header, &absolute, args.output_format)?;
+                write_chain_absolute(&mut out, &header, &absolute, args.output_format)?;
                 stats.passed += 1;
             }
         } else {
             validate_block_span_from_blocks(&header, &blocks)?;
             if passes_block_filters_blocks(args, &blocks) {
-                write_chain_dense(stdout, &header, &blocks)?;
+                out.header(&header, header.id)?;
+                out.blocks(&blocks)?;
                 stats.passed += 1;
             }
         }
     }
-    *next_generated_id = reader.next_generated_id();
-    Ok(())
+    Ok(out.finish()?)
 }
 
 /// Parses a strand string to get the first byte.
 fn parse_query_strand(value: &str) -> Result<u8, String> {
     Ok(value.as_bytes().first().copied().unwrap_or(0))
-}
-
-/// Logs a warning for negative scores (placeholder for future logging).
-fn reserve_negative_score_warning(header: &OwnedChainHeader) {
-    if header.score < 0 {
-        log::warn!("chain id {} has negative score {}", header.id, header.score);
-    }
 }
 
 /// Validates chain header coordinates.
@@ -1093,169 +997,43 @@ fn is_haplotype(name: &[u8]) -> bool {
         .any(|window| window == b"_hap" || window == b"_alt")
 }
 
-/// Writes a chain in dense format.
+/// Writes a chain from blocks with absolute coordinates.
 ///
-/// Dense format is: size [dt dq] on each line.
-/// Gap sizes are only written if not the last block.
+/// Dense format is `size dt dq` on each line, long format is
+/// `tStart qStart size dt dq`. The last block has no gaps.
 ///
 /// # Arguments
 ///
-/// * `writer` - Output writer
+/// * `line` - Output writer
 /// * `header` - Chain header
 /// * `blocks` - Chain blocks
+/// * `output_format` - Dense or long
 ///
 /// # Output
 ///
 /// Returns `Ok(())` on success or `Err(CliError)` on failure
 fn write_chain_absolute<W: Write>(
-    writer: &mut W,
+    line: &mut LineWriter<'_, W>,
     header: &OwnedChainHeader,
     blocks: &[CBlock],
     output_format: OutputFormat,
 ) -> Result<(), CliError> {
-    write_header(writer, header)?;
-    match output_format {
-        OutputFormat::Dense => write_absolute_as_dense(writer, blocks)?,
-        OutputFormat::Long => write_absolute_as_long(writer, blocks)?,
-    }
-    writer.write_all(b"\n")?;
-    Ok(())
-}
-
-/// Writes a chain with absolute coordinates in dense format.
-fn write_absolute_as_dense<W: Write>(writer: &mut W, blocks: &[CBlock]) -> Result<(), CliError> {
+    line.header(header, header.id)?;
     for (ix, block) in blocks.iter().enumerate() {
-        write!(writer, "{}", block.target_end - block.target_start)?;
-        if ix + 1 < blocks.len() {
-            let next = &blocks[ix + 1];
-            write!(
-                writer,
-                "\t{}\t{}",
-                next.target_start - block.target_end,
-                next.query_start - block.query_end
-            )?;
+        if output_format == OutputFormat::Long {
+            line.number(block.target_start, b'\t')?;
+            line.number(block.query_start, b'\t')?;
         }
-        writer.write_all(b"\n")?;
-    }
-    Ok(())
-}
-
-/// Writes a chain with absolute coordinates in long format.
-fn write_absolute_as_long<W: Write>(writer: &mut W, blocks: &[CBlock]) -> Result<(), CliError> {
-    for (ix, block) in blocks.iter().enumerate() {
-        write!(
-            writer,
-            "{}\t{}\t{}",
-            block.target_start,
-            block.query_start,
-            block.target_end - block.target_start
-        )?;
-        if ix + 1 < blocks.len() {
-            let next = &blocks[ix + 1];
-            write!(
-                writer,
-                "\t{}\t{}",
-                next.target_start - block.target_end,
-                next.query_start - block.query_end
-            )?;
+        let size = block.target_end - block.target_start;
+        if let Some(next) = blocks.get(ix + 1) {
+            line.number(size, b'\t')?;
+            line.number(next.target_start - block.target_end, b'\t')?;
+            line.number(next.query_start - block.query_end, b'\n')?;
+        } else {
+            line.number(size, b'\n')?;
         }
-        writer.write_all(b"\n")?;
     }
-    Ok(())
-}
-
-/// Writes a chain in dense format.
-///
-/// Dense format is: size [dt dq] on each line.
-/// Gap sizes are only written if not the last block.
-///
-/// # Arguments
-///
-/// * `writer` - Output writer
-/// * `header` - Chain header
-/// * `blocks` - Chain blocks
-///
-/// # Example
-///
-/// ```ignore
-/// use chaintools::cli::filter::write_chain_dense;
-/// use chaintools::{OwnedChainHeader, Block};
-/// use std::io::BufWriter;
-///
-/// let header = OwnedChainHeader::new(
-///     1000,
-///     b"chr1".to_vec(),
-///     1000,
-///     chaintools::Strand::Plus,
-///     0,
-///     100,
-///     b"chr2".to_vec(),
-///     1000,
-///     chaintools::Strand::Plus,
-///     0,
-///     100,
-///     1,
-/// );
-/// let blocks = vec![
-///     Block {
-///         size: 50,
-///         gap_reference: 10,
-///         gap_query: 5,
-///     },
-///     Block {
-///         size: 30,
-///         gap_reference: 0,
-///         gap_query: 0,
-///     },
-/// ];
-/// let mut writer = BufWriter::new(Vec::new());
-/// let _ = write_chain_dense(&mut writer, &header, &blocks);
-/// let _ = writer.into_inner();
-/// ```
-fn write_chain_dense<W: Write>(
-    writer: &mut W,
-    header: &OwnedChainHeader,
-    blocks: &[Block],
-) -> Result<(), CliError> {
-    write_header(writer, header)?;
-    for (ix, block) in blocks.iter().enumerate() {
-        write!(writer, "{}", block.size)?;
-        if ix + 1 < blocks.len() {
-            write!(writer, "\t{}\t{}", block.gap_reference, block.gap_query)?;
-        }
-        writer.write_all(b"\n")?;
-    }
-    writer.write_all(b"\n")?;
-    Ok(())
-}
-
-/// Writes a chain header line in chain format.
-///
-/// # Arguments
-///
-/// * `writer` - Output writer
-/// * `header` - Chain header to write
-///
-/// # Output
-///
-/// Returns `Ok(())` on success or `Err(CliError)` on failure
-fn write_header<W: Write>(writer: &mut W, header: &OwnedChainHeader) -> Result<(), CliError> {
-    write!(writer, "chain {} ", header.score)?;
-    writer.write_all(&header.reference_name)?;
-    write!(
-        writer,
-        " {} + {} {} ",
-        header.reference_size, header.reference_start, header.reference_end
-    )?;
-    writer.write_all(&header.query_name)?;
-    write!(writer, " {} ", header.query_size)?;
-    writer.write_all(&[strand_to_byte(header.query_strand)])?;
-    writeln!(
-        writer,
-        " {} {} {}",
-        header.query_start, header.query_end, header.id
-    )?;
-    Ok(())
+    Ok(line.text(b"\n")?)
 }
 
 /// Converts Strand enum to byte representation.
