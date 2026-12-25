@@ -37,7 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Chains are parsed, worked on and written on all threads** by `filter`,
   `sort`, `merge --sort-by`, `swap`, `bed`, `score` and `antirepeat`, in the
   order of the input. The uncompressed text of every command is byte-identical to
-  0.0.14. Streaming commands still hold a limited amount of text: at most two
+  0.0.14, except for the two repairs of `filter` below. Streaming commands still hold a limited amount of text: at most two
   pieces of the file for each thread, of about 1 MB or one chain, and fewer if the
   chains are very long.
 - `score` loads only the 2bit sequences that its chains are on, as `antirepeat`
@@ -57,6 +57,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - `--threads` had no effect; it now sets the number of threads.
+- `filter` keeps comment lines (`#`, `##`) in their places, as `sort`, `swap` and
+  `antirepeat` do; it dropped them.
+- `filter` writes the target strand of the input; it wrote `+` for every chain.
 - `coverage --intervals` with an annotation from a pipe, as in `<(cat x.bed)`,
   reported 0 bases or did not end, since the annotation is opened more than once.
 

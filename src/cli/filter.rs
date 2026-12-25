@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 use chaintools::io::writer::LineWriter;
-use chaintools::{Block, ChainError, OwnedChainHeader, Strand, StreamingReader};
+use chaintools::{Block, ChainError, OwnedChainHeader, Strand, StreamItem, StreamingReader};
 use clap::{Args, ValueEnum};
 
 use super::CliError;
@@ -486,9 +486,15 @@ where
 {
     let mut blocks = Vec::new();
     let mut out = LineWriter::new(stdout);
-    while let Some(mut header) = reader.next_header()? {
-        // Written chains always have their target on `+`.
-        header.reference_strand = Strand::Plus;
+    while let Some(item) = reader.next_item()? {
+        let header = match item {
+            StreamItem::MetaLine(line) => {
+                out.text(&line)?;
+                out.text(b"\n")?;
+                continue;
+            }
+            StreamItem::Header(header) => header,
+        };
         stats.read += 1;
         if header.score < 0 {
             stats.negative.push((header.id, header.score));
@@ -1292,6 +1298,28 @@ mod tests {
 
         assert_eq!(stdout, "chain 10 chr1 100 + 0 30 qry1 100 + 0 30 1\n20\n\n");
         assert_eq!(stderr, "2 zero length gaps eliminated\n");
+    }
+
+    #[test]
+    fn comments_and_the_target_strand_are_kept() {
+        let first = TempChain::new(&format!("##matrix=a\n{CHAIN_A}#between\n{CHAIN_C}#end\n"));
+        let minus = CHAIN_A.replacen("1000 +", "1000 -", 1);
+        let second = TempChain::new(&format!("##matrix=b\n{minus}"));
+        let run = |more: &[&str]| {
+            let mut args = vec![arg("--chain"), first.arg(), second.arg()];
+            args.extend(more.iter().map(|value| arg(value)));
+            run_ok(args).0
+        };
+
+        let all = format!("##matrix=a\n{CHAIN_A}#between\n{CHAIN_C}#end\n##matrix=b\n{minus}");
+        assert_eq!(run(&[]), all);
+        assert_eq!(run(&["--merge-zero-gaps"]), all);
+        // Those of dropped chains stay too.
+        assert_eq!(
+            run(&["--target-names", "chr3"]),
+            format!("##matrix=a\n#between\n{CHAIN_C}#end\n##matrix=b\n")
+        );
+        assert!(run(&["--output-format", "long"]).contains("chain 100 chr1 1000 - 10 60 "));
     }
 
     #[test]
