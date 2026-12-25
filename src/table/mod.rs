@@ -39,7 +39,7 @@ mod store;
 mod write;
 
 pub use ask::{Depth, Hit, Hits, Place, Places, Stretch, on_plus};
-pub use read::{Column, Group, Lists, Table};
+pub use read::{Chains, Column, Group, Lists, Table};
 pub use store::{Store, species_file};
 pub use write::{Part, Writer};
 
