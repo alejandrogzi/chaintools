@@ -99,6 +99,9 @@ Matching chains are written to standard output in UCSC chain format.
 - Arguments use descriptive chaintools names rather than UCSC flag names.
 - Disabled filters are represented by omitted options, not sentinel defaults
   such as `-2147483647`.
+- Comment lines (`#`, `##`) are kept, also those next to dropped chains.
+  `chainFilter` drops them.
+- The target strand is written as in the input. `chainFilter` always writes `+`.
 - `--chain-id` accepts only positive identifiers.
 - Score filter thresholds are non-negative, but parsed chain scores may be
   negative. Negative scores pass `--max-score` thresholds and fail positive
