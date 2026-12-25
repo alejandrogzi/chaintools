@@ -34,14 +34,17 @@ Sort chain records from a chain file or standard input.
 
 - `--chain <PATH>`: read a chain file.
 - No `--chain`: read chain data from standard input.
-- `.gz` input paths are supported when the `gzip` feature is enabled.
+- Gzip, BGZF and zstd input is recognised by its content, whatever its name.
 
 ## Output
 
 - `--out-chain <PATH>`: write sorted chains to this path.
 - No `--out-chain`: write sorted chains to standard output.
-- `--gzip`: gzip-compress the output. Output is uncompressed unless this option
-  is present. Requires the `gzip` feature.
+- Compression follows the output name: `.gz` and `.bgz` are written as BGZF,
+  `.zst` as zstd, anything else as plain text. `--compress none|gzip|zstd`
+  overrides the name, `--gzip` is short for `--compress gzip`, and
+  `--compress-level <N>` sets the level. See
+  [compressed files](../usage/usage.md#compressed-files).
 - `--out-index <PATH>`: write an index of output offsets for the selected
   primary sort key.
 
@@ -67,7 +70,8 @@ Sort chain records from a chain file or standard input.
   internal spill-and-merge sorting instead of a separate `merge-sort` tool.
 - Input can come from `--chain <PATH>` or standard input.
 - Output can go to `--out-chain <PATH>` or standard output.
-- Output gzip compression is explicit with `--gzip`.
+- Output is compressed when its name ends in `.gz`, `.bgz` or `.zst`, or with
+  `--compress`.
 - Sorting mode is selected with `--sort-by score|target|query` instead of
   separate UCSC boolean flags.
 - Equal primary keys are normalized to a deterministic order. Ties are broken by
@@ -75,7 +79,7 @@ Sort chain records from a chain file or standard input.
 - The implementation preserves existing chain ids by default. Pass `--rename`
   to renumber them sequentially in sorted order, similar to UCSC
   `chainMergeSort`.
-- `--out-index` is not allowed together with `--gzip` because index offsets are
+- `--out-index` is not allowed together with compressed output because index offsets are
   defined on uncompressed output bytes.
 - Metadata lines beginning with `#` are copied to the beginning of the output in
   input encounter order before sorted chains are written.

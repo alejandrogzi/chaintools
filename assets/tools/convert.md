@@ -41,14 +41,17 @@ chaintools convert \
   --query query.2bit-or-fasta \
   [--chain input.chain] \
   [--output out.vcf] \
-  [--gzip]
+  [--gzip | --compress none|gzip|zstd] \
+  [--compress-level N]
 ```
 
 If `--chain` is omitted, input is read from standard input. If `--output` is omitted, output is written to standard output. The output type is decided by `--to`, so there is one generic `--output` rather than a per-format flag.
 
-`--reference` and `--query` accept `.2bit`, `.fa`, `.fasta`, `.fna`, and gzipped FASTA variants.
+For VCF and MAF the name of the output decides about compression: `.gz` and `.bgz` are written as BGZF, `.zst` as zstd. `--compress` overrides it; see [compressed files](../usage/usage.md#compressed-files).
 
-`--to bam` requires a build with the `bam` feature (included in `--all-features`), and rejects `--gzip` because BAM output is already block-compressed.
+`--reference` and `--query` accept `.2bit`, `.fa`, `.fasta`, `.fna`, and compressed FASTA variants (`.gz`, `.bgz`, `.zst`).
+
+`--to bam` requires a build with the `bam` feature (included in `--all-features`), and rejects the compression options because BAM output is already block-compressed.
 
 ## VCF
 
@@ -85,4 +88,4 @@ Conversion fails clearly, rather than emitting partial or wrong records, on a mi
 
 ## Non-goals
 
-No liftover, PAF, SAM, AXT, PSL, BCF, tabix, bgzip-specific VCF, genotypes, full variant normalization, or local realignment inside chain gaps.
+No liftover, PAF, SAM, AXT, PSL, BCF, tabix indexes, genotypes, full variant normalization, or local realignment inside chain gaps.

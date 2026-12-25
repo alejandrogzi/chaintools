@@ -36,10 +36,13 @@ Swaps the target and query sides of every chain, so the same alignment is descri
 chaintools swap \
   [--chain input.chain] \
   [--out-chain output.chain] \
-  [--gzip]
+  [--gzip | --compress none|gzip|zstd] \
+  [--compress-level N]
 ```
 
 If `--chain` is omitted, input is read from standard input. If `--out-chain` is omitted, output is written to standard output.
+
+The name of the output decides about compression: `.gz` and `.bgz` are written as BGZF, `.zst` as zstd. `--compress` overrides it; see [compressed files](../usage/usage.md#compressed-files).
 
 ```bash
 cat input.chain | chaintools swap > swapped.chain
@@ -53,7 +56,7 @@ cat input.chain | chaintools swap > swapped.chain
 - Score and chain ID are preserved.
 - Output order matches input order; nothing is sorted implicitly. Pipe into `chaintools sort` if you need sorted output.
 - `#` metadata lines are preserved in stream order.
-- Chains are streamed one at a time, so memory does not grow with input size.
+- Chains are streamed in parts of about 1 MB, or of one chain if that is longer, so memory does not grow with the number of chains.
 
 ## Validation
 
@@ -67,5 +70,5 @@ A chain is rejected, rather than silently mistranslated, when:
 ## Differences from UCSC `chainSwap`
 
 - Uses descriptive named arguments instead of positional UCSC arguments.
-- Supports stdin/stdout and optional gzip-compressed output.
+- Supports stdin/stdout and optional BGZF or zstd output.
 - Validates block/span consistency instead of assuming it.

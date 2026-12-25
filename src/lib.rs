@@ -15,7 +15,8 @@
 //! - **Parallel processing**: Multi-threaded parsing with the `rayon` feature
 //! - **Streaming**: Low-memory streaming parser suitable for stdin and pipes
 //! - **Indexing**: Random access to individual chains with the `index` feature
-//! - **Compression**: Built-in gzip support with the `gzip` feature
+//! - **Compression**: BGZF and gzip with the `gzip` feature, zstd with the `zstd` feature,
+//!   read and written on several threads by [`io::pack`]
 //! - **Writing**: Chain and metadata writers available without sequence support
 //! - **Feature-gated dependencies**: Minimal footprint by enabling only needed features
 //!
@@ -87,7 +88,8 @@
 //! ## Feature flags
 //!
 //! - `mmap`: Memory mapping support for efficient handling of large files
-//! - `gzip`: Built-in gzip compression support
+//! - `gzip`: BGZF output, and BGZF and gzip input; needs a C compiler, for libdeflate
+//! - `zstd`: zstd output and input; needs a C compiler, for zstd
 //! - `index`: Random access indexing for chains
 //! - `parallel`: Multi-threaded parsing with rayon
 //! - `write`: Marker feature for writer-only dependents; writers are exported unconditionally

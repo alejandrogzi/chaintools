@@ -134,9 +134,13 @@ impl AntiRepeatEngine {
         reference_names: Option<&HashSet<Vec<u8>>>,
         query_names: Option<&HashSet<Vec<u8>>>,
     ) -> Result<Self, ChainError> {
+        let (reference, query) = SequenceResolver::new_pair(
+            (reference.as_ref(), reference_names),
+            (query.as_ref(), query_names),
+        )?;
         Ok(Self {
-            reference: SequenceResolver::new_filtered(reference, reference_names)?,
-            query: SequenceResolver::new_filtered(query, query_names)?,
+            reference,
+            query,
             config,
         })
     }

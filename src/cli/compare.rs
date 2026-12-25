@@ -8,8 +8,10 @@ use std::path::{Path, PathBuf};
 
 use chaintools::{Strand, StreamingReader};
 use clap::Args;
+use rayon::prelude::ParallelSliceMut;
 
 use super::CliError;
+use super::output::open_chains;
 use super::stats::{self, ChainStats, TargetStats};
 
 // ponytail: in-memory ceiling, configurable via --memory-ceiling; add per-key external sort if real inputs exceed it.
@@ -167,7 +169,7 @@ where
 }
 
 fn analyze_path(path: &Path) -> Result<ChainStats, CliError> {
-    stats::analyze(&mut StreamingReader::from_path(path)?)
+    stats::analyze(&mut open_chains(path)?)
 }
 
 fn ensure_compatible(a: &ChainStats, b: &ChainStats) -> Result<(), CliError> {
@@ -227,7 +229,7 @@ fn canonicalize_path(
     names: &mut NameInterner,
 ) -> Result<Vec<Segment>, CliError> {
     canonicalize(
-        &mut StreamingReader::from_path(path)?,
+        &mut open_chains(path)?,
         expected_blocks,
         names,
     )
@@ -304,7 +306,7 @@ fn canonicalize<R: BufRead>(
         }
     }
 
-    segments.sort_unstable();
+    segments.par_sort_unstable();
     let mut kept = 0usize;
     for index in 0..segments.len() {
         let segment = segments[index];
@@ -401,7 +403,7 @@ fn projected_coverage(segments: &[Segment], query_side: bool) -> Result<(u64, u6
             delta: -1,
         });
     }
-    events.sort_unstable_by_key(|event| (event.sequence, event.position));
+    events.par_sort_unstable_by_key(|event| (event.sequence, event.position));
 
     let mut covered = 0u64;
     let mut multi = 0u64;

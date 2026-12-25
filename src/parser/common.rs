@@ -172,6 +172,9 @@ pub(crate) fn parse_header_with_default_id(
     offset: usize,
     default_id: u64,
 ) -> Result<(ChainMeta, bool), ChainError> {
+    if let Some(meta) = parse_plain_header(line, offset) {
+        return Ok((meta, true));
+    }
     let mut cursor = TokenCursor::new(line);
     let Some((kw_start, kw_end)) = cursor.next() else {
         return Err(ChainError::Format {
@@ -221,6 +224,126 @@ pub(crate) fn parse_header_with_default_id(
         },
         has_explicit_id,
     ))
+}
+
+/// Parses a header line in its usual form: all twelve fields with single spaces
+/// between them and nothing behind the id.
+///
+/// `None` stands for everything else, also for what is wrong: such a line is for
+/// the slower code that tells what the matter is.
+fn parse_plain_header(line: &[u8], offset: usize) -> Option<ChainMeta> {
+    let mut rest = line.strip_prefix(b"chain ")?;
+    let negative = rest.first() == Some(&b'-');
+    if negative {
+        rest = &rest[1..];
+    }
+    let mut at = line.len() - rest.len();
+
+    // A number and the space behind it; the id ends with the line instead.
+    let number = |at: &mut usize| {
+        let start = *at;
+        let mut value = 0u64;
+        while let Some(&byte) = line.get(*at) {
+            let digit = byte.wrapping_sub(b'0');
+            if digit > 9 {
+                if byte != b' ' {
+                    return None;
+                }
+                break;
+            }
+            value = value.wrapping_mul(10).wrapping_add(u64::from(digit));
+            *at += 1;
+        }
+        // Up to 18 digits fit in an i64 as well.
+        let digits = *at - start;
+        *at += 1;
+        (1..=18).contains(&digits).then_some(value)
+    };
+    let name = |at: &mut usize| {
+        let start = *at;
+        while *line.get(*at)? > b' ' {
+            *at += 1;
+        }
+        let end = *at;
+        *at += 1;
+        (end > start && line[end] == b' ').then_some(offset + start..offset + end)
+    };
+    let strand = |at: &mut usize| {
+        let strand = match line.get(*at..*at + 2)? {
+            b"+ " => Strand::Plus,
+            b"- " => Strand::Minus,
+            _ => return None,
+        };
+        *at += 2;
+        Some(strand)
+    };
+    let short = |at: &mut usize| u32::try_from(number(at)?).ok();
+
+    let score = number(&mut at)? as i64;
+    let meta = ChainMeta {
+        score: if negative { -score } else { score },
+        reference_name: name(&mut at)?,
+        reference_size: short(&mut at)?,
+        reference_strand: strand(&mut at)?,
+        reference_start: short(&mut at)?,
+        reference_end: short(&mut at)?,
+        query_name: name(&mut at)?,
+        query_size: short(&mut at)?,
+        query_strand: strand(&mut at)?,
+        query_start: short(&mut at)?,
+        query_end: short(&mut at)?,
+        id: number(&mut at)?,
+        blocks: 0..0,
+    };
+    (at == line.len() + 1).then_some(meta)
+}
+
+/// Parses a block line in its usual form from the start of `text`: one number, or
+/// three with single tabs or spaces between them, and a newline.
+///
+/// Returns the block and the length of the line. `None` stands for everything
+/// else, also for what is wrong: such a line is for [`parse_block`].
+#[inline]
+pub(crate) fn parse_plain_block(text: &[u8]) -> Option<(Block, usize)> {
+    let mut at = 0;
+    let mut number = || {
+        let start = at;
+        let mut value = 0u64;
+        loop {
+            let byte = *text.get(at)?;
+            at += 1;
+            let digit = byte.wrapping_sub(b'0');
+            if digit > 9 {
+                // Up to 19 digits do not overflow a u64.
+                let digits = at - 1 - start;
+                let value = u32::try_from(value).ok()?;
+                return (1..=19).contains(&digits).then_some((value, byte));
+            }
+            value = value.wrapping_mul(10).wrapping_add(u64::from(digit));
+        }
+    };
+    let (size, end) = number()?;
+    let (gap_reference, gap_query) = match end {
+        b'\n' => (0, 0),
+        b'\t' | b' ' => {
+            let (gap_reference, end) = number()?;
+            if end != b'\t' && end != b' ' {
+                return None;
+            }
+            let (gap_query, end) = number()?;
+            if end != b'\n' {
+                return None;
+            }
+            (gap_reference, gap_query)
+        }
+        _ => return None,
+    };
+    let block = Block {
+        size,
+        gap_reference,
+        gap_query,
+    };
+    Some((block, at))
 }
 
 /// Parses a chain block line into a Block struct.

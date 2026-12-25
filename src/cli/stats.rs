@@ -9,6 +9,7 @@ use chaintools::{ChainError, OwnedChain, Strand, StreamingReader};
 use clap::Args;
 
 use super::CliError;
+use super::output::open_chains;
 
 #[derive(Debug, Args)]
 pub struct StatsArgs {
@@ -252,7 +253,7 @@ where
     super::ensure_inputs_exist(&[], &[("input chain", args.chain.as_deref())])?;
 
     let stats = if let Some(path) = &args.chain {
-        analyze(&mut StreamingReader::from_path(path)?)?
+        analyze(&mut open_chains(path)?)?
     } else {
         analyze(&mut StreamingReader::new(stdin))?
     };

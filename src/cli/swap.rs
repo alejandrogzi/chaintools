@@ -1,19 +1,16 @@
 // Copyright (c) 2026 Alejandro Gonzales-Irribarren <alejandrxgzi@gmail.com>
 // Distributed under the terms of the Apache License, Version 2.0.
 
-use std::fs::File;
-use std::io::{BufRead, BufWriter, Write};
+use std::io::{BufRead, Write};
 use std::path::PathBuf;
 
-use chaintools::io::writer::write_chain_dense;
+use chaintools::io::writer::LineWriter;
 use chaintools::{ChainError, OwnedChain, Strand, StreamItem, StreamingReader};
 use clap::Args;
-#[cfg(feature = "gzip")]
-use flate2::{Compression, write::GzEncoder};
 
 use super::CliError;
-
-const OUTPUT_BUFFER_CAPACITY: usize = 1024 * 1024;
+use super::batch::for_chains;
+use super::output::CompressArgs;
 
 /// Command-line arguments for the swap subcommand.
 ///
@@ -46,12 +43,8 @@ pub struct SwapArgs {
     )]
     out_chain: Option<PathBuf>,
 
-    #[arg(
-        short = 'G',
-        long = "gzip",
-        help = "Compress swap output with gzip. Requires the `gzip` feature."
-    )]
-    gzip: bool,
+    #[command(flatten)]
+    compression: CompressArgs,
 }
 
 /// Runs the swap subcommand.
@@ -80,7 +73,7 @@ where
     W: Write,
     E: Write,
 {
-    validate_output_args(&args)?;
+    let encoding = args.compression.encoding(args.out_chain.as_deref())?;
     super::ensure_inputs_exist(&[], &[("input chain", args.chain.as_deref())])?;
     if let Some(out_chain) = &args.out_chain {
         super::validate_distinct_paths("--out-chain", out_chain, args.chain.as_deref())?;
@@ -96,63 +89,9 @@ where
         .map_or_else(|| "<stdout>".to_owned(), |path| path.display().to_string());
     log::info!("swap: reading chains from {input_desc}, writing to {output_desc}");
 
-    if let Some(path) = &args.out_chain {
-        let file = File::create(path)?;
-        let writer = BufWriter::with_capacity(OUTPUT_BUFFER_CAPACITY, file);
-        if args.gzip {
-            run_gzip_output(&args, stdin, writer)?;
-        } else {
-            let mut writer = writer;
-            run_to_writer(&args, stdin, &mut writer)?;
-            writer.flush()?;
-        }
-    } else if args.gzip {
-        run_gzip_output(&args, stdin, stdout)?;
-    } else {
-        run_to_writer(&args, stdin, stdout)?;
-        stdout.flush()?;
-    }
-
-    Ok(())
-}
-
-#[cfg(feature = "gzip")]
-fn run_gzip_output<R, W>(args: &SwapArgs, stdin: &mut R, writer: W) -> Result<(), CliError>
-where
-    R: BufRead,
-    W: Write,
-{
-    let mut writer = GzEncoder::new(writer, Compression::fast());
-    run_to_writer(args, stdin, &mut writer)?;
-    writer.try_finish()?;
-    writer.get_mut().flush()?;
-    Ok(())
-}
-
-#[cfg(not(feature = "gzip"))]
-fn run_gzip_output<R, W>(_args: &SwapArgs, _stdin: &mut R, _writer: W) -> Result<(), CliError>
-where
-    R: BufRead,
-    W: Write,
-{
-    Err(CliError::Message(
-        "--gzip requires chaintools to be built with the `gzip` feature".to_owned(),
-    ))
-}
-
-#[cfg(feature = "gzip")]
-fn validate_output_args(_args: &SwapArgs) -> Result<(), CliError> {
-    Ok(())
-}
-
-#[cfg(not(feature = "gzip"))]
-fn validate_output_args(args: &SwapArgs) -> Result<(), CliError> {
-    if args.gzip {
-        return Err(CliError::Message(
-            "--gzip requires chaintools to be built with the `gzip` feature".to_owned(),
-        ));
-    }
-    Ok(())
+    encoding.write_to(args.out_chain.as_deref(), stdout, |mut out| {
+        run_to_writer(&args, stdin, &mut out)
+    })
 }
 
 fn run_to_writer<R, W>(args: &SwapArgs, stdin: &mut R, writer: &mut W) -> Result<(), CliError>
@@ -160,41 +99,48 @@ where
     R: BufRead,
     W: Write,
 {
-    let written = if let Some(path) = &args.chain {
-        let mut reader = StreamingReader::from_path(path)?;
-        process_stream(&mut reader, writer)?
-    } else {
-        let mut reader = StreamingReader::new(stdin);
-        process_stream(&mut reader, writer)?
-    };
+    let mut written = 0;
+    for_chains(
+        args.chain.as_slice(),
+        stdin,
+        writer,
+        |_| (),
+        process_stream,
+        |swapped: u64| {
+            written += swapped;
+            Ok(())
+        },
+    )?;
 
     super::log_summary("swap", &[("chains", written), ("written", written)]);
     Ok(())
 }
 
 /// Streams chains through the swap transform, returning the number written.
-fn process_stream<R: BufRead, W: Write>(
-    reader: &mut StreamingReader<R>,
-    writer: &mut W,
-) -> Result<u64, CliError> {
-    let mut written = 0u64;
+fn process_stream(
+    reader: &mut StreamingReader<&[u8]>,
+    out: &mut Vec<u8>,
+    written: &mut u64,
+) -> Result<(), CliError> {
+    let mut line = LineWriter::new(out);
     while let Some(item) = reader.next_item()? {
         match item {
-            StreamItem::MetaLine(line) => {
-                writer.write_all(&line)?;
-                writer.write_all(b"\n")?;
+            StreamItem::MetaLine(meta) => {
+                line.text(&meta)?;
+                line.text(b"\n")?;
             }
             StreamItem::Header(header) => {
                 let offset = header.offset;
                 let blocks = reader.read_blocks(offset)?;
                 let mut chain = header.into_chain(blocks);
                 swap_chain(&mut chain, offset)?;
-                write_chain_dense(writer, &chain)?;
-                written += 1;
+                line.header(&chain, chain.id)?;
+                line.blocks(&chain.blocks)?;
+                *written += 1;
             }
         }
     }
-    Ok(written)
+    Ok(line.finish()?)
 }
 
 /// Swaps a chain's target and query sides in place (UCSC `chainSwap`).
@@ -322,7 +268,7 @@ mod tests {
             SwapArgs {
                 chain: None,
                 out_chain: None,
-                gzip: false,
+                compression: CompressArgs::default(),
             },
             &mut stdin,
             &mut stdout,
@@ -338,7 +284,7 @@ mod tests {
             .expect("swap arguments should parse");
         assert_eq!(cli.args.chain, Some(PathBuf::from("in.chain")));
         assert!(cli.args.out_chain.is_none());
-        assert!(!cli.args.gzip);
+        assert!(!cli.args.compression.gzip);
     }
 
     #[test]
@@ -407,7 +353,7 @@ mod tests {
             SwapArgs {
                 chain: None,
                 out_chain: None,
-                gzip: false,
+                compression: CompressArgs::default(),
             },
             &mut stdin,
             &mut stdout,
@@ -426,7 +372,7 @@ mod tests {
             SwapArgs {
                 chain: None,
                 out_chain: None,
-                gzip: false,
+                compression: CompressArgs::default(),
             },
             &mut stdin,
             &mut stdout,

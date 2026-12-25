@@ -6,13 +6,17 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use chaintools::io::pack::Format;
+use chaintools::io::storage::open_text;
 use chaintools::{Chain, Reader, Strand};
 use clap::{Args, ValueEnum};
 use genepred::cli::feature::{FeatureKind, FeatureOptions, run as extract};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
+use super::output::threads;
 use super::{CliError, bed::BedSide};
 
 const INPUT_LIST_BUFFER_CAPACITY: usize = 1024 * 1024;
@@ -159,10 +163,65 @@ where
     Ok(())
 }
 
+/// The text of an annotation that is compressed or comes from a pipe in a temporary
+/// file, under a name that still tells its format. The extraction reads files by
+/// name, more than once.
+struct UnpackedFile {
+    path: PathBuf,
+}
+
+impl UnpackedFile {
+    /// `None` for a regular file that neither by its first bytes nor by its name is
+    /// compressed: it can be read as it is.
+    fn of(path: &Path) -> Result<Option<Self>, CliError> {
+        let regular = std::fs::metadata(path)?.is_file();
+        let (format, mut text) = open_text(path, threads())?;
+        let named = Format::of_name(path);
+        if regular && format == Format::Plain && named == Format::Plain {
+            return Ok(None);
+        }
+        let inner = match named {
+            Format::Plain => path,
+            _ => Path::new(path.file_stem().unwrap_or(path.as_os_str())),
+        };
+        let extension = inner.extension().unwrap_or_default().to_string_lossy();
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let folder = std::env::temp_dir();
+        let file = folder.join(format!(
+            ".chaintools-coverage-{}-{nonce}.{extension}",
+            std::process::id()
+        ));
+        let unwritten = |error: std::io::Error| {
+            CliError::Message(format!(
+                "cannot write the text of {} to a temporary file in {}: {error}",
+                path.display(),
+                folder.display()
+            ))
+        };
+        let mut out = File::create_new(&file).map_err(unwritten)?;
+        let unpacked = Self { path: file };
+        std::io::copy(&mut text, &mut out).map_err(|error| match error.kind() {
+            std::io::ErrorKind::StorageFull => unwritten(error),
+            _ => error.into(),
+        })?;
+        Ok(Some(unpacked))
+    }
+}
+
+impl Drop for UnpackedFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 fn load_feature_space(args: &CoverageArgs) -> Result<FeatureSpace, CliError> {
     let mut bed3 = Vec::new();
+    let unpacked = UnpackedFile::of(&args.intervals)?;
     let summary = extract(
-        &args.intervals,
+        unpacked.as_ref().map_or(&args.intervals, |file| &file.path),
         &mut bed3,
         &FeatureOptions {
             kind: match args.feature {

@@ -2,6 +2,7 @@
 // Distributed under the terms of the Apache License, Version 2.0.
 
 pub mod anti_repeat;
+mod batch;
 pub mod bed;
 pub mod compare;
 pub mod convert;
@@ -9,6 +10,7 @@ pub mod coverage;
 pub mod filter;
 pub mod liftover;
 pub mod merge;
+pub mod output;
 pub mod score;
 pub mod sort;
 mod sort_core;
@@ -459,12 +461,8 @@ fn configure_logging(level: LevelFilter) -> Result<(), CliError> {
 fn configure_threads(threads: usize) -> Result<(), CliError> {
     rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
-        .build()
-        .map_err(|err| {
-            CliError::Message(format!("failed to configure global thread pool: {err}"))
-        })?;
-
-    Ok(())
+        .build_global()
+        .map_err(|err| CliError::Message(format!("failed to configure global thread pool: {err}")))
 }
 
 #[cfg(test)]

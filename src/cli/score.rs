@@ -1,25 +1,24 @@
 // Copyright (c) 2026 Alejandro Gonzales-Irribarren <alejandrxgzi@gmail.com>
 // Distributed under the terms of the Apache License, Version 2.0.
 
-use std::fs::File;
-use std::io::{BufRead, BufWriter, Write};
+use std::cmp::Reverse;
+use std::io::{BufRead, Write};
+use std::ops::Range;
 use std::path::PathBuf;
 
-use chaintools::io::writer::{write_chain_dense, write_chain_header};
+use chaintools::io::writer::{LineWriter, write_chain_header};
 use chaintools::seq::score::chainscore::ChainScorer;
 use chaintools::seq::score::gapcalc::GapCalc;
 use chaintools::seq::score::scoring::ScoreMatrix;
 use chaintools::seq::sequence::SequenceCache;
 use chaintools::{ChainError, OwnedChain, StreamItem, StreamingReader};
 use clap::Args;
-#[cfg(feature = "gzip")]
-use flate2::{Compression, write::GzEncoder};
+use rayon::prelude::ParallelSliceMut;
 
 use super::CliError;
-
-const OUTPUT_BUFFER_CAPACITY: usize = 1024 * 1024;
-const MAX_BATCH_CHAINS: usize = 256;
-const MAX_BATCH_BLOCKS: usize = 65_536;
+use super::anti_repeat::collect_referenced_names;
+use super::batch::{for_chains, write_items};
+use super::output::CompressArgs;
 
 /// Command-line arguments for the score subcommand.
 ///
@@ -68,12 +67,8 @@ pub struct ScoreArgs {
     )]
     out_chain: Option<PathBuf>,
 
-    #[arg(
-        short = 'G',
-        long = "gzip",
-        help = "Compress score output with gzip. Requires the `gzip` feature."
-    )]
-    gzip: bool,
+    #[command(flatten)]
+    compression: CompressArgs,
 
     #[arg(
         short = 'm',
@@ -140,7 +135,7 @@ where
     W: Write,
     E: Write,
 {
-    validate_output_args(&args)?;
+    let encoding = args.compression.encoding(args.out_chain.as_deref())?;
     super::ensure_inputs_exist(
         &[("reference", &args.reference), ("query", &args.query)],
         &[
@@ -180,95 +175,96 @@ where
         Some(spec) => GapCalc::from_linear_gap(spec)?,
         None => GapCalc::default_costs(),
     };
-    let scorer = ChainScorer::new(&args.reference, &args.query, matrix, gap)?;
+    // Only sequences that chains are on have to be loaded. A file with an error in it
+    // is told of below, when its chains are read.
+    let names = args
+        .chain
+        .as_deref()
+        .filter(|chain| chain.is_file())
+        .and_then(|chain| collect_referenced_names(chain).ok())
+        .unzip();
+    let scorer = ChainScorer::new_filtered(
+        &args.reference,
+        &args.query,
+        matrix,
+        gap,
+        names.0.as_ref(),
+        names.1.as_ref(),
+    )?;
 
     // Chains skipped because of a missing sequence (only when
     // --skip-missing-chains is set); reported as warnings after processing.
     let mut skipped: Vec<SkippedChain> = Vec::new();
 
-    #[cfg(feature = "gzip")]
-    if args.gzip {
-        let writer = open_output_writer(&args, stdout)?;
-        let mut encoder = GzEncoder::new(writer, Compression::fast());
-        if let Some(path) = &args.chain {
-            let mut reader = StreamingReader::from_path(path)?;
-            process_stream(&mut reader, &scorer, &mut encoder, &args, &mut skipped)?;
-        } else {
-            let mut reader = StreamingReader::new(stdin);
-            process_stream(&mut reader, &scorer, &mut encoder, &args, &mut skipped)?;
-        }
-        encoder.try_finish()?;
-        encoder.get_mut().flush()?;
-        warn_skipped(stderr, &skipped)?;
-        return Ok(());
-    }
-
-    let mut writer = open_output_writer(&args, stdout)?;
-    if let Some(path) = &args.chain {
-        let mut reader = StreamingReader::from_path(path)?;
-        process_stream(&mut reader, &scorer, &mut writer, &args, &mut skipped)?;
-    } else {
-        let mut reader = StreamingReader::new(stdin);
-        process_stream(&mut reader, &scorer, &mut writer, &args, &mut skipped)?;
-    }
-    writer.flush()?;
+    encoding.write_to(args.out_chain.as_deref(), stdout, |mut out| {
+        process(&args, stdin, &scorer, &mut out, &mut skipped)
+    })?;
     warn_skipped(stderr, &skipped)?;
     Ok(())
 }
 
-/// Validates output arguments for the score command.
-#[cfg(feature = "gzip")]
-fn validate_output_args(_args: &ScoreArgs) -> Result<(), CliError> {
-    Ok(())
-}
-
-/// Validates output arguments for the score command.
+/// Rescores all chains of the input and writes those that are kept.
 ///
-/// Returns an error if gzip is requested but the gzip feature is not enabled.
-#[cfg(not(feature = "gzip"))]
-fn validate_output_args(args: &ScoreArgs) -> Result<(), CliError> {
-    if args.gzip {
-        return Err(CliError::Message(
-            "--gzip requires chaintools to be built with the `gzip` feature".to_owned(),
-        ));
-    }
-    Ok(())
-}
-
-/// Processes chains from a streaming reader through the scorer.
-///
-/// Dispatches to the streaming (input-order) path or, when `--sort-by-score`
-/// is set, the buffered score-descending path. Chains skipped because of a
-/// missing sequence are appended to `skipped`.
-fn process_stream<R: BufRead, W: Write>(
-    reader: &mut StreamingReader<R>,
+/// They stay in the order of the input, with the metadata lines between them, and are
+/// written as they come. With `--sort-by-score` all are held in memory: the metadata
+/// lines come first, then the chains by descending score, equal ones as in the input.
+fn process<R: BufRead, W: Write>(
+    args: &ScoreArgs,
+    stdin: &mut R,
     scorer: &ChainScorer,
     writer: &mut W,
-    args: &ScoreArgs,
     skipped: &mut Vec<SkippedChain>,
 ) -> Result<(), CliError> {
     let mut stats = ScoreStats::default();
-    if args.sort_by_score {
-        process_sorted(
-            reader,
-            scorer,
-            writer,
-            args.min_score,
-            args.skip_missing_chains,
-            skipped,
-            &mut stats,
-        )?;
-    } else {
-        process_streaming(
-            reader,
-            scorer,
-            writer,
-            args.min_score,
-            args.skip_missing_chains,
-            skipped,
-            &mut stats,
-        )?;
+    let mut batches = 0;
+    let mut comments = Vec::new();
+    let mut texts = Vec::new();
+    let mut kept = Vec::new();
+    for_chains(
+        args.chain.as_slice(),
+        stdin,
+        writer,
+        |input| log::debug!("scoring {input}"),
+        |reader, out, tally| score_chains(args, reader, scorer, out, tally),
+        |tally: Scored| {
+            let new = tally.stats;
+            log::debug!(
+                "scored batch: {} read, {} scored, {} kept, {} below min, {} missing",
+                new.read,
+                new.scored,
+                new.kept,
+                new.scored - new.kept,
+                new.read - new.scored
+            );
+            stats.read += new.read;
+            stats.scored += new.scored;
+            stats.kept += new.kept;
+            batches += 1;
+            skipped.extend(tally.skipped);
+            comments.extend(tally.comments);
+            kept.extend(
+                (tally.places.into_iter())
+                    .map(|(score, place)| (Reverse(score), texts.len(), place.start, place.end)),
+            );
+            texts.push(tally.text);
+            Ok(())
+        },
+    )?;
+
+    for line in &comments {
+        writer.write_all(line)?;
+        writer.write_all(b"\n")?;
     }
+    kept.par_sort_unstable();
+    write_items(
+        kept.len(),
+        |n| kept[n].3 - kept[n].2,
+        |n, out| {
+            let (_, text, start, end) = kept[n];
+            out.extend_from_slice(&texts[text][start..end]);
+        },
+        writer,
+    )?;
 
     super::log_summary(
         "score",
@@ -276,9 +272,9 @@ fn process_stream<R: BufRead, W: Write>(
             ("read", stats.read),
             ("scored", stats.scored),
             ("kept", stats.kept),
-            ("below_min", stats.below_min),
+            ("below_min", stats.scored - stats.kept),
             ("missing", skipped.len() as u64),
-            ("batches", stats.batches),
+            ("batches", batches),
         ],
     );
     Ok(())
@@ -290,161 +286,18 @@ struct ScoreStats {
     read: u64,
     scored: u64,
     kept: u64,
-    below_min: u64,
-    batches: u64,
 }
 
-/// Records one rescored batch into `stats` and logs a per-batch DEBUG line.
-fn record_batch(stats: &mut ScoreStats, read: u64, scored: u64, kept: u64) {
-    stats.read += read;
-    stats.scored += scored;
-    stats.kept += kept;
-    stats.below_min += scored - kept;
-    stats.batches += 1;
-    log::debug!(
-        "scored batch: {read} read, {scored} scored, {kept} kept, {} below min, {} missing",
-        scored - kept,
-        read - scored
-    );
-}
-
-/// Streaming, input-order processing (the default, fastest path).
-///
-/// Accumulates chains into a bounded batch, flushing on metadata lines (which
-/// are echoed inline, in input order) and at EOF. Each flush rescores the
-/// batch in parallel and writes kept chains in batch (input) order.
-fn process_streaming<R: BufRead, W: Write>(
-    reader: &mut StreamingReader<R>,
-    scorer: &ChainScorer,
-    writer: &mut W,
-    min_score: i64,
-    skip_missing: bool,
-    skipped: &mut Vec<SkippedChain>,
-    stats: &mut ScoreStats,
-) -> Result<(), CliError> {
-    let mut pending = Vec::new();
-    let mut pending_blocks = 0usize;
-
-    while let Some(item) = reader.next_item()? {
-        match item {
-            StreamItem::MetaLine(line) => {
-                flush_pending(
-                    &mut pending,
-                    scorer,
-                    writer,
-                    min_score,
-                    skip_missing,
-                    skipped,
-                    stats,
-                )?;
-                pending_blocks = 0;
-                writer.write_all(&line)?;
-                writer.write_all(b"\n")?;
-            }
-            StreamItem::Header(header) => {
-                let blocks = reader.read_blocks(header.offset)?;
-                pending_blocks = pending_blocks.saturating_add(blocks.len());
-                pending.push(header.into_chain(blocks));
-                if pending.len() >= MAX_BATCH_CHAINS || pending_blocks >= MAX_BATCH_BLOCKS {
-                    flush_pending(
-                        &mut pending,
-                        scorer,
-                        writer,
-                        min_score,
-                        skip_missing,
-                        skipped,
-                        stats,
-                    )?;
-                    pending_blocks = 0;
-                }
-            }
-        }
-    }
-
-    flush_pending(
-        &mut pending,
-        scorer,
-        writer,
-        min_score,
-        skip_missing,
-        skipped,
-        stats,
-    )?;
-    Ok(())
-}
-
-/// Buffered, score-descending processing (`--sort-by-score`).
-///
-/// Comments are collected and emitted first (in input order), then all kept
-/// chains are emitted sorted by score descending (stable). This is not
-/// streaming: the full kept set is held in memory.
-fn process_sorted<R: BufRead, W: Write>(
-    reader: &mut StreamingReader<R>,
-    scorer: &ChainScorer,
-    writer: &mut W,
-    min_score: i64,
-    skip_missing: bool,
-    skipped: &mut Vec<SkippedChain>,
-    stats: &mut ScoreStats,
-) -> Result<(), CliError> {
-    let mut comments: Vec<Vec<u8>> = Vec::new();
-    let mut kept: Vec<OwnedChain> = Vec::new();
-    let mut pending = Vec::new();
-    let mut pending_blocks = 0usize;
-
-    while let Some(item) = reader.next_item()? {
-        match item {
-            StreamItem::MetaLine(line) => {
-                collect_pending(
-                    &mut pending,
-                    scorer,
-                    min_score,
-                    &mut kept,
-                    skip_missing,
-                    skipped,
-                    stats,
-                )?;
-                pending_blocks = 0;
-                comments.push(line);
-            }
-            StreamItem::Header(header) => {
-                let blocks = reader.read_blocks(header.offset)?;
-                pending_blocks = pending_blocks.saturating_add(blocks.len());
-                pending.push(header.into_chain(blocks));
-                if pending.len() >= MAX_BATCH_CHAINS || pending_blocks >= MAX_BATCH_BLOCKS {
-                    collect_pending(
-                        &mut pending,
-                        scorer,
-                        min_score,
-                        &mut kept,
-                        skip_missing,
-                        skipped,
-                        stats,
-                    )?;
-                    pending_blocks = 0;
-                }
-            }
-        }
-    }
-    collect_pending(
-        &mut pending,
-        scorer,
-        min_score,
-        &mut kept,
-        skip_missing,
-        skipped,
-        stats,
-    )?;
-
-    for line in &comments {
-        writer.write_all(line)?;
-        writer.write_all(b"\n")?;
-    }
-    kept.sort_by(|a, b| b.score.cmp(&a.score));
-    for chain in &kept {
-        write_chain_dense(writer, chain)?;
-    }
-    Ok(())
+/// What is collected from a part of the input.
+#[derive(Default)]
+struct Scored {
+    stats: ScoreStats,
+    skipped: Vec<SkippedChain>,
+    // For `--sort-by-score`: metadata lines, the text of the kept chains, and the
+    // score and the place of each in it.
+    comments: Vec<Vec<u8>>,
+    text: Vec<u8>,
+    places: Vec<(i64, Range<usize>)>,
 }
 
 /// A chain dropped because its reference/query sequence is absent.
@@ -455,162 +308,62 @@ struct SkippedChain {
     missing: String,
 }
 
-/// Outcome of rescoring a single chain.
-enum ChainScore {
-    /// Successfully rescored (header score already overwritten).
-    Scored(OwnedChain),
-    /// Skipped because a referenced sequence was missing (skip_missing only).
-    MissingSkipped { header: String, missing: String },
-}
-
-/// Rescores the pending batch and writes kept chains in batch order.
-fn flush_pending<W: Write>(
-    pending: &mut Vec<OwnedChain>,
+/// Rescores the chains of a reader.
+fn score_chains(
+    args: &ScoreArgs,
+    reader: &mut StreamingReader<&[u8]>,
     scorer: &ChainScorer,
-    writer: &mut W,
-    min_score: i64,
-    skip_missing: bool,
-    skipped: &mut Vec<SkippedChain>,
-    stats: &mut ScoreStats,
+    out: &mut Vec<u8>,
+    tally: &mut Scored,
 ) -> Result<(), CliError> {
-    if pending.is_empty() {
-        return Ok(());
-    }
-    let batch = std::mem::take(pending);
-    let read = batch.len() as u64;
-    let mut scored = 0u64;
-    let mut kept = 0u64;
-    for outcome in score_batch(batch, scorer, skip_missing)? {
-        match outcome {
-            ChainScore::Scored(chain) => {
-                scored += 1;
-                if chain.score >= min_score {
-                    kept += 1;
-                    write_chain_dense(writer, &chain)?;
-                }
-            }
-            ChainScore::MissingSkipped { header, missing } => {
-                skipped.push(SkippedChain { header, missing });
-            }
-        }
-    }
-    record_batch(stats, read, scored, kept);
-    Ok(())
-}
-
-/// Rescores the pending batch and appends kept chains to `kept` in batch order.
-fn collect_pending(
-    pending: &mut Vec<OwnedChain>,
-    scorer: &ChainScorer,
-    min_score: i64,
-    kept: &mut Vec<OwnedChain>,
-    skip_missing: bool,
-    skipped: &mut Vec<SkippedChain>,
-    stats: &mut ScoreStats,
-) -> Result<(), CliError> {
-    if pending.is_empty() {
-        return Ok(());
-    }
-    let batch = std::mem::take(pending);
-    let read = batch.len() as u64;
-    let mut scored = 0u64;
-    let mut kept_count = 0u64;
-    for outcome in score_batch(batch, scorer, skip_missing)? {
-        match outcome {
-            ChainScore::Scored(chain) => {
-                scored += 1;
-                if chain.score >= min_score {
-                    kept_count += 1;
-                    kept.push(chain);
-                }
-            }
-            ChainScore::MissingSkipped { header, missing } => {
-                skipped.push(SkippedChain { header, missing });
-            }
-        }
-    }
-    record_batch(stats, read, scored, kept_count);
-    Ok(())
-}
-
-/// Rescores a batch of chains in parallel, overwriting each header score.
-///
-/// Returns one [`ChainScore`] per input chain, in input order; filtering by
-/// `min_score` is left to the caller. When `skip_missing` is set, a chain whose
-/// sequence is absent yields [`ChainScore::MissingSkipped`] instead of erroring.
-#[cfg(feature = "parallel")]
-fn score_batch(
-    batch: Vec<OwnedChain>,
-    scorer: &ChainScorer,
-    skip_missing: bool,
-) -> Result<Vec<ChainScore>, CliError> {
-    use rayon::prelude::*;
-
-    let results: Vec<Result<ChainScore, ChainError>> = batch
-        .into_par_iter()
-        .map_init(SequenceCache::default, |cache, chain| {
-            score_one(scorer, cache, chain, skip_missing)
-        })
-        .collect();
-
-    let mut scored = Vec::with_capacity(results.len());
-    for result in results {
-        scored.push(result?);
-    }
-    Ok(scored)
-}
-
-/// Rescores a batch of chains sequentially, overwriting each header score.
-#[cfg(not(feature = "parallel"))]
-fn score_batch(
-    batch: Vec<OwnedChain>,
-    scorer: &ChainScorer,
-    skip_missing: bool,
-) -> Result<Vec<ChainScore>, CliError> {
     let mut cache = SequenceCache::default();
-    let mut scored = Vec::with_capacity(batch.len());
-    for chain in batch {
-        scored.push(score_one(scorer, &mut cache, chain, skip_missing)?);
-    }
-    Ok(scored)
-}
-
-/// Rescores a single chain, classifying a missing-sequence error as a skip.
-///
-/// On success the chain's header score is overwritten and the chain is returned
-/// as [`ChainScore::Scored`]. A [`ChainError::MissingSequence`] is converted to
-/// [`ChainScore::MissingSkipped`] when `skip_missing` is set; otherwise (and for
-/// every other error) the error propagates.
-fn score_one(
-    scorer: &ChainScorer,
-    cache: &mut SequenceCache,
-    mut chain: OwnedChain,
-    skip_missing: bool,
-) -> Result<ChainScore, ChainError> {
-    match scorer.score_chain(cache, &chain) {
-        Ok(score) => {
-            chain.score = score;
-            Ok(ChainScore::Scored(chain))
-        }
-        Err(err) => {
-            if skip_missing && matches!(err, ChainError::MissingSequence { .. }) {
-                Ok(ChainScore::MissingSkipped {
-                    header: format_header_line(&chain),
-                    missing: missing_sequence_name(err),
-                })
-            } else {
-                Err(err)
+    let mut blocks = Vec::new();
+    let mut out = LineWriter::new(if args.sort_by_score {
+        &mut tally.text
+    } else {
+        out
+    });
+    while let Some(item) = reader.next_item()? {
+        let header = match item {
+            StreamItem::MetaLine(line) if args.sort_by_score => {
+                tally.comments.push(line);
+                continue;
             }
+            StreamItem::MetaLine(line) => {
+                out.text(&line)?;
+                out.text(b"\n")?;
+                continue;
+            }
+            StreamItem::Header(header) => header,
+        };
+        reader.read_blocks_into(header.offset, &mut blocks)?;
+        let mut chain = header.into_chain(blocks);
+        tally.stats.read += 1;
+        match scorer.score_chain(&mut cache, &chain) {
+            Ok(score) => {
+                chain.score = score;
+                tally.stats.scored += 1;
+                if score >= args.min_score {
+                    tally.stats.kept += 1;
+                    let start = out.written();
+                    out.header(&chain, chain.id)?;
+                    out.blocks(&chain.blocks)?;
+                    if args.sort_by_score {
+                        tally.places.push((score, start..out.written()));
+                    }
+                }
+            }
+            Err(ChainError::MissingSequence { name }) if args.skip_missing_chains => {
+                tally.skipped.push(SkippedChain {
+                    header: format_header_line(&chain),
+                    missing: name.into_owned(),
+                });
+            }
+            Err(error) => return Err(error.into()),
         }
+        blocks = chain.blocks;
     }
-}
-
-/// Extracts the name from a [`ChainError::MissingSequence`] (empty otherwise).
-fn missing_sequence_name(err: ChainError) -> String {
-    match err {
-        ChainError::MissingSequence { name } => name.into_owned(),
-        _ => String::new(),
-    }
+    Ok(out.finish()?)
 }
 
 /// Reconstructs a chain's header line (without trailing newline) for reporting.
@@ -646,50 +399,13 @@ fn warn_skipped<E: Write>(stderr: &mut E, skipped: &[SkippedChain]) -> Result<()
     Ok(())
 }
 
-enum OutputWriter<'a, W: Write> {
-    Stdout(&'a mut W),
-    File(BufWriter<File>),
-}
-
-impl<W: Write> Write for OutputWriter<'_, W> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        match self {
-            OutputWriter::Stdout(writer) => writer.write(buf),
-            OutputWriter::File(writer) => writer.write(buf),
-        }
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        match self {
-            OutputWriter::Stdout(writer) => writer.flush(),
-            OutputWriter::File(writer) => writer.flush(),
-        }
-    }
-}
-
-/// Opens the output writer based on arguments (stdout or a file).
-fn open_output_writer<'a, W: Write>(
-    args: &ScoreArgs,
-    stdout: &'a mut W,
-) -> Result<OutputWriter<'a, W>, CliError> {
-    if let Some(path) = &args.out_chain {
-        let file = File::create(path)?;
-        Ok(OutputWriter::File(BufWriter::with_capacity(
-            OUTPUT_BUFFER_CAPACITY,
-            file,
-        )))
-    } else {
-        Ok(OutputWriter::Stdout(stdout))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use clap::Parser;
     #[cfg(feature = "gzip")]
     use flate2::read::MultiGzDecoder;
-    use std::fs;
+    use std::fs::{self, File};
     #[cfg(feature = "gzip")]
     use std::io::Read;
     use std::io::{BufWriter, Cursor};
@@ -743,7 +459,7 @@ mod tests {
             query,
             chain: None,
             out_chain: None,
-            gzip: false,
+            compression: CompressArgs::default(),
             min_score: 1_000,
             score_scheme: None,
             linear_gap: None,
@@ -963,7 +679,7 @@ mod tests {
                 query,
                 chain: None,
                 out_chain: None,
-                gzip: false,
+                compression: CompressArgs::default(),
                 min_score: 1_000,
                 score_scheme: None,
                 linear_gap: None,
@@ -1014,7 +730,7 @@ mod tests {
         let mut stderr = Vec::new();
         let mut args = base_args(reference, query);
         args.out_chain = Some(output.clone());
-        args.gzip = true;
+        args.compression.gzip = true;
         args.min_score = 100;
         run(args, &mut stdin, &mut stdout, &mut stderr).expect("score run");
 

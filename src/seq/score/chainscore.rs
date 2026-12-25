@@ -12,11 +12,12 @@
 //! integer and reproduces kent's `double` + `%1.0f` output for any realistic
 //! genome.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use crate::model::block::AbsoluteBlock;
 use crate::model::error::ChainError;
-use crate::seq::revcomp::reverse_complement_in_place;
+use crate::seq::revcomp::complement_base;
 use crate::seq::score::gapcalc::GapCalc;
 use crate::seq::score::scoring::{CompactMatrix, ScoreMatrix};
 use crate::seq::sequence::{SequenceCache, SequenceResolver};
@@ -94,12 +95,30 @@ impl ChainScorer {
         matrix: ScoreMatrix,
         gap: GapCalc,
     ) -> Result<Self, ChainError> {
-        let compact = matrix.compact();
+        Self::new_filtered(reference, query, matrix, gap, None, None)
+    }
+
+    /// Creates a scorer that loads only the named 2bit sequences.
+    ///
+    /// A chain on another sequence is a [`ChainError::MissingSequence`]. `None`
+    /// loads all of them.
+    pub fn new_filtered<P: AsRef<Path>, Q: AsRef<Path>>(
+        reference: P,
+        query: Q,
+        matrix: ScoreMatrix,
+        gap: GapCalc,
+        reference_names: Option<&HashSet<Vec<u8>>>,
+        query_names: Option<&HashSet<Vec<u8>>>,
+    ) -> Result<Self, ChainError> {
+        let (reference, query) = SequenceResolver::new_pair(
+            (reference.as_ref(), reference_names),
+            (query.as_ref(), query_names),
+        )?;
         Ok(Self {
-            reference: SequenceResolver::new(reference)?,
-            query: SequenceResolver::new(query)?,
+            reference,
+            query,
+            compact: matrix.compact(),
             matrix,
-            compact,
             gap,
         })
     }
@@ -139,23 +158,18 @@ impl ChainScorer {
 
         let t_seq =
             self.reference
-                .fetch(cache, &chain.reference_name, chain.reference_start, t_len)?;
-        let q_seq = match chain.query_strand {
-            Strand::Plus => self
-                .query
-                .fetch(cache, &chain.query_name, chain.query_start, q_len)?,
-            Strand::Minus => {
-                let fetch_start = chain
-                    .query_size
-                    .checked_sub(chain.query_end)
-                    .ok_or_else(|| score_error("query minus-strand fetch underflows"))?;
-                let mut seq = self
-                    .query
-                    .fetch(cache, &chain.query_name, fetch_start, q_len)?;
-                reverse_complement_in_place(&mut seq);
-                seq
-            }
+                .range(cache, &chain.reference_name, chain.reference_start, t_len)?;
+        // The query of a chain on `-` is read backwards from the end of its range.
+        let minus = chain.query_strand == Strand::Minus;
+        let q_start = if minus {
+            chain
+                .query_size
+                .checked_sub(chain.query_end)
+                .ok_or_else(|| score_error("query minus-strand fetch underflows"))?
+        } else {
+            chain.query_start
         };
+        let q_seq = self.query.range(cache, &chain.query_name, q_start, q_len)?;
 
         let mut score: i64 = 0;
         let mut t_pos = chain.reference_start;
@@ -170,11 +184,20 @@ impl ChainScorer {
             let t_block = t_seq
                 .get(t_off..t_off + size)
                 .ok_or_else(|| score_error("target block exceeds fetched sequence"))?;
-            let q_block = q_seq
-                .get(q_off..q_off + size)
-                .ok_or_else(|| score_error("query block exceeds fetched sequence"))?;
+            if q_off + size > q_seq.len() {
+                return Err(score_error("query block exceeds fetched sequence"));
+            }
 
-            score += score_ungapped_slices(q_block, t_block, &self.compact);
+            score += if minus {
+                let end = q_seq.len() - q_off;
+                let q_block = q_seq[end - size..end].iter().rev();
+                q_block
+                    .zip(t_block)
+                    .map(|(&q, &t)| i64::from(self.compact.pair(complement_base(q), t)))
+                    .sum()
+            } else {
+                score_ungapped_slices(&q_seq[q_off..q_off + size], t_block, &self.compact)
+            };
 
             if index + 1 < block_count {
                 let dq = gap_to_i32(block.gap_query, "query")?;

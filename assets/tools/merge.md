@@ -33,10 +33,11 @@ merges multiple chain files into one output file.
 Inputs:
 - `--chains <PATH>...`: explicit input chain paths in the given order
 - `--file <PATH>`: text file with one input chain path per nonblank line
+- gzip, BGZF and zstd inputs are recognised by their content and can be mixed with plain ones
 
 Output:
 - `--out-chain <PATH>`: required output path
-- `--gzip`: gzip-compress the output stream
+- compression follows the output name: `.gz` and `.bgz` are written as BGZF, `.zst` as zstd, anything else as plain text; `--compress none|gzip|zstd`, `--gzip` and `--compress-level <N>` override this (see [compressed files](../usage/usage.md#compressed-files))
 
 Sorting:
 - no `--sort-by`: merge input text in input order without reparsing
