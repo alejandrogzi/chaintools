@@ -221,7 +221,7 @@ impl<'a> AlignedSegmentIter<'a> {
 
     /// Puts the next segment into `segment`: all that [`next`](Iterator::next) would
     /// give, without new memory once the buffers are long enough. What was there is
-    /// gone, also at the end and after an error.
+    /// overwritten. After an error, nothing in it is of use.
     pub fn next_into(&mut self, segment: &mut SegmentBuf) -> Option<Result<(), ChainError>> {
         while self.next == self.set.segments.len() {
             self.next = 0;
