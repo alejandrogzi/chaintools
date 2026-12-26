@@ -102,7 +102,7 @@ chaintools convert --to maf --kent-compat -c net.chain -r hg38.2bit -q mm39.2bit
 
 A line for each segment, as `lastz --format=paf:wfmash` writes them: 12 columns, then `AS:i:` (score, HOXD70), `cg:Z:` (with `=`, `X`, `I`, `D`) and `ci:i:` (id of the chain).
 
-- The query of the chain is the query of the PAF, and the reference its target. Positions of the query are on its plus strand.
+- The query of the chain is in the first columns, the query of the PAF, and the reference in those after the strand. Positions of the query are on its plus strand.
 - A segment ends at a gap on both sides, and with `--max-gap` at a longer one.
 - `=` stands for the same letter, so also for two `N`. The mapping quality is 255, not known.
 - `--left-align canonical` puts each gap that can stand at several places where `paffy left_align --canonical` puts it, which is the same place for both strands. `AS:i:` stays the score before that.

@@ -121,8 +121,8 @@ pub enum LeftAlign {
 }
 
 impl AlignArgs {
-    /// The first option that is given but is not for `target`.
-    pub(super) fn unfit(&self, target: ConvertTarget) -> Option<&'static str> {
+    /// The first option that is given but is not for this format.
+    pub(super) fn unfit(&self, to: ConvertTarget) -> Option<&'static str> {
         use ConvertTarget::{Chain, Maf, Paf, Table};
         let rows: [(&str, bool, &[ConvertTarget]); 11] = [
             (
@@ -147,7 +147,7 @@ impl AlignArgs {
         ];
         let unfit = rows
             .iter()
-            .find(|(_, given, fits)| *given && !fits.contains(&target));
+            .find(|(_, given, fits)| *given && !fits.contains(&to));
         unfit.map(|(name, ..)| *name)
     }
 

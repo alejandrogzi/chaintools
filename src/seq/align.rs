@@ -781,8 +781,8 @@ pub struct PafRecord<'a> {
 }
 
 impl PafRecord<'_> {
-    /// Appends the line: the twelve columns with the chain's query as query and
-    /// its reference as target, then the tags of `lastz --format=paf:wfmash`
+    /// Appends the line: the twelve columns with the query of the chain first
+    /// and its reference second, then the tags of `lastz --format=paf:wfmash`
     /// (`AS:i`, `cg:Z`) and `ci:i`. Query coordinates are on the forward strand.
     ///
     /// Fails if the segment lies outside the query.
