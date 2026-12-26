@@ -116,6 +116,7 @@ pub mod table;
 
 pub use model::block::{AbsoluteBlock, Block, BlockSlice, absolute_to_dense_blocks};
 pub use model::chain::{Chain, Strand};
+pub use model::cut::cut_chain;
 pub use model::error::ChainError;
 
 #[cfg(feature = "index")]

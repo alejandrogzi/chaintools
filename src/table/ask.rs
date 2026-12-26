@@ -23,7 +23,7 @@ pub struct Place {
 
 /// The part of a place in one tile.
 #[derive(Clone, Copy)]
-struct Piece {
+pub(super) struct Piece {
     tile: u32,
     start: u32,
     end: u32,
@@ -32,7 +32,7 @@ struct Piece {
 }
 
 /// Rows as ranges, and the pieces of each.
-type RowPieces<'p> = (Vec<Range<usize>>, Vec<&'p [Piece]>);
+pub(super) type RowPieces<'p> = (Vec<Range<usize>>, Vec<&'p [Piece]>);
 
 /// Places, sorted to be looked for in tables.
 pub struct Places<'a> {
@@ -78,7 +78,7 @@ impl<'a> Places<'a> {
     }
 
     /// Whether a group of rows can have something for any place.
-    fn may_be_in(&self, group: &Group) -> bool {
+    pub(super) fn may_be_in(&self, group: &Group) -> bool {
         let Some((low, high)) = group.names().filter(|(low, high)| low <= high) else {
             return true;
         };
@@ -96,7 +96,7 @@ impl<'a> Places<'a> {
 
     /// The rows of a group that are in tiles with pieces: as ranges, and for each
     /// row in them its pieces.
-    fn rows(&self, group: &Group) -> Result<RowPieces<'_>, ChainError> {
+    pub(super) fn rows(&self, group: &Group) -> Result<RowPieces<'_>, ChainError> {
         let all = group.all();
         let tiles = group.tiles(&all)?;
         let names = match group.names() {
@@ -400,6 +400,70 @@ fn union(mut spans: Vec<(u32, u32, u32)>) -> Vec<(u32, u32, u32)> {
     spans
 }
 
+impl Place {
+    /// Sorts places by the names of their sequences, in the order of their bytes, and
+    /// by their start, and joins those that overlap or touch. Empty ones are left out.
+    pub fn joined(mut places: Vec<Place>) -> Vec<Place> {
+        places.retain(|place| place.start < place.end);
+        places.sort_unstable_by(|a, b| (&a.name, a.start).cmp(&(&b.name, b.start)));
+        places.dedup_by(|next, place| {
+            let joined = next.name == place.name && next.start <= place.end;
+            if joined {
+                place.end = place.end.max(next.end);
+            }
+            joined
+        });
+        places
+    }
+}
+
+impl Table {
+    /// The sequences of the reference on which it has a chain, with their sizes, in
+    /// the order of the bytes of their names.
+    pub fn sequences(&self) -> Result<Vec<(Vec<u8>, u32)>, ChainError> {
+        sequences([self])
+    }
+}
+
+/// The sequences of the reference in some tables.
+fn sequences<'a>(
+    tables: impl IntoIterator<Item = &'a Table>,
+) -> Result<Vec<(Vec<u8>, u32)>, ChainError> {
+    let groups: Vec<Group> = tables.into_iter().flat_map(Table::groups).collect();
+    let found: Vec<Vec<(Vec<u8>, i64)>> = groups
+        .par_iter()
+        .map(|group| {
+            if let Some((name, size)) = group.only_sequence() {
+                return Ok(vec![(name.to_vec(), size)]);
+            }
+            let names = group.text(Column::RName, &group.all())?;
+            let sizes = group.numbers(Column::RSize, &group.all())?;
+            let mut some: Vec<(Vec<u8>, i64)> = Vec::new();
+            for (name, size) in names.iter().zip(sizes) {
+                if some.last().is_none_or(|(last, _)| last != name.data()) {
+                    some.push((name.data().to_vec(), size));
+                }
+            }
+            Ok(some)
+        })
+        .collect::<Result<_, ChainError>>()?;
+    let mut all: Vec<(Vec<u8>, i64)> = found.into_iter().flatten().collect();
+    all.sort_unstable();
+    all.dedup();
+    if let Some(two) = all.windows(2).find(|two| two[0].0 == two[1].0) {
+        let name = String::from_utf8_lossy(&two[0].0);
+        return Err(ChainError::Unsupported {
+            msg: format!(
+                "the species are against different references: {name} has {} and {} bases",
+                two[0].1, two[1].1
+            )
+            .into(),
+        });
+    }
+    let sizes = all.into_iter().map(|(name, size)| (name, size as u32));
+    Ok(sizes.collect())
+}
+
 impl Store {
     /// How many species align each base of these places, by any of their chains.
     ///
@@ -449,40 +513,7 @@ impl Store {
     /// The sequences of the reference on which any species has a chain, with their
     /// sizes, in the order of the bytes of their names.
     pub fn sequences(&self) -> Result<Vec<(Vec<u8>, u32)>, ChainError> {
-        let found: Vec<Vec<(Vec<u8>, i64)>> = self
-            .species
-            .par_iter()
-            .flat_map(|(_, table)| table.groups().collect::<Vec<_>>())
-            .map(|group| {
-                if let Some((name, size)) = group.only_sequence() {
-                    return Ok(vec![(name.to_vec(), size)]);
-                }
-                let names = group.text(Column::RName, &group.all())?;
-                let sizes = group.numbers(Column::RSize, &group.all())?;
-                let mut some: Vec<(Vec<u8>, i64)> = Vec::new();
-                for (name, size) in names.iter().zip(sizes) {
-                    if some.last().is_none_or(|(last, _)| last != name.data()) {
-                        some.push((name.data().to_vec(), size));
-                    }
-                }
-                Ok(some)
-            })
-            .collect::<Result<_, ChainError>>()?;
-        let mut all: Vec<(Vec<u8>, i64)> = found.into_iter().flatten().collect();
-        all.sort_unstable();
-        all.dedup();
-        if let Some(two) = all.windows(2).find(|two| two[0].0 == two[1].0) {
-            let name = String::from_utf8_lossy(&two[0].0);
-            return Err(ChainError::Unsupported {
-                msg: format!(
-                    "the species are against different references: {name} has {} and {} bases",
-                    two[0].1, two[1].1
-                )
-                .into(),
-            });
-        }
-        let sizes = all.into_iter().map(|(name, size)| (name, size as u32));
-        Ok(sizes.collect())
+        sequences(self.species.iter().map(|(_, table)| table))
     }
 }
 

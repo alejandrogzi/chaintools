@@ -16,9 +16,11 @@
 
 use std::ops::Range;
 
+use super::genome::Genome;
 use super::revcomp::complement_base;
 use super::score::chainscore::score_ungapped_slices;
 use super::score::scoring::{CompactMatrix, ScoreMatrix};
+use crate::io::stream::OwnedChain;
 use crate::model::block::Block;
 use crate::model::chain::Strand;
 use crate::model::error::ChainError;
@@ -144,6 +146,158 @@ impl Iterator for Segments<'_> {
                 });
             }
         }
+    }
+}
+
+/// The segments of some chains, to be used in any order and by several threads.
+///
+/// This holds where they are; the bases are read when [`SegmentSet::bases`] is
+/// called.
+#[derive(Debug, Default)]
+pub struct SegmentSet {
+    /// Without their blocks.
+    chains: Vec<OwnedChain>,
+    blocks: Vec<Block>,
+    segments: Vec<(u32, Segment)>,
+}
+
+impl SegmentSet {
+    /// Cuts a chain into segments, as [`Segments`] does, and adds them.
+    pub fn add(&mut self, mut chain: OwnedChain, max_gap: Option<u32>) -> Result<(), ChainError> {
+        let number = u32::try_from(self.chains.len()).map_err(|_| ChainError::Unsupported {
+            msg: "too many chains at once".into(),
+        })?;
+        let first = self.blocks.len();
+        let segments = Segments::new(
+            chain.reference_start..chain.reference_end,
+            chain.query_start..chain.query_end,
+            &chain.blocks,
+            max_gap,
+        )?;
+        self.segments.extend(segments.map(|mut segment| {
+            segment.blocks = segment.blocks.start + first..segment.blocks.end + first;
+            (number, segment)
+        }));
+        self.blocks.append(&mut chain.blocks);
+        chain.blocks = Vec::new();
+        self.chains.push(chain);
+        Ok(())
+    }
+
+    /// Sorts the segments by the name of the reference sequence, in the order of its
+    /// bytes, and by their start. Of those with the same start the last comes first,
+    /// as `axtSort` has it.
+    pub fn sort(&mut self) {
+        let mut names: Vec<&[u8]> = self
+            .chains
+            .iter()
+            .map(|chain| &*chain.reference_name)
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        let ranks: Vec<usize> = self
+            .chains
+            .iter()
+            .map(|chain| names.partition_point(|name| *name < &*chain.reference_name))
+            .collect();
+        self.segments.reverse();
+        self.segments
+            .sort_by_key(|(chain, segment)| (ranks[*chain as usize], segment.reference.start));
+    }
+
+    /// The number of segments.
+    pub fn len(&self) -> usize {
+        self.segments.len()
+    }
+
+    /// Whether there are none.
+    pub fn is_empty(&self) -> bool {
+        self.segments.is_empty()
+    }
+
+    /// Segment `n`: the number of its chain, counted from 0 in the order in which
+    /// they were added; the chain, without blocks; and where the segment is.
+    pub fn get(&self, n: usize) -> (usize, &OwnedChain, &Segment) {
+        let (chain, segment) = &self.segments[n];
+        (*chain as usize, &self.chains[*chain as usize], segment)
+    }
+
+    /// Reads the bases of segment `n` into `bases`, which is used again.
+    pub fn bases<'a>(
+        &'a self,
+        n: usize,
+        genomes: Genomes,
+        bases: &'a mut Bases,
+    ) -> Result<Aligned<'a>, ChainError> {
+        let (_, chain, segment) = self.get(n);
+        genomes.read(chain, segment, bases)?;
+        Ok(Aligned::new(
+            segment,
+            &self.blocks,
+            &bases.reference,
+            &bases.query,
+        ))
+    }
+}
+
+/// The two genomes of some chains.
+#[derive(Debug, Clone, Copy)]
+pub struct Genomes<'g> {
+    pub reference: &'g Genome,
+    pub query: &'g Genome,
+}
+
+/// The bases of a segment on both sides, in the direction of the chain.
+#[derive(Debug, Default)]
+pub struct Bases {
+    pub reference: Vec<u8>,
+    pub query: Vec<u8>,
+}
+
+impl Genomes<'_> {
+    /// Reads the bases of a segment of `chain`. Those of the reference are on its
+    /// plus strand, as in every usual chain file.
+    ///
+    /// Fails if a genome does not have the sequence with the size that the chain
+    /// says: these are not the genomes that were aligned.
+    pub fn read(
+        &self,
+        chain: &OwnedChain,
+        segment: &Segment,
+        bases: &mut Bases,
+    ) -> Result<(), ChainError> {
+        let sides = [
+            (
+                self.reference,
+                &chain.reference_name,
+                chain.reference_size,
+                Strand::Plus,
+                &segment.reference,
+                &mut bases.reference,
+            ),
+            (
+                self.query,
+                &chain.query_name,
+                chain.query_size,
+                chain.query_strand,
+                &segment.query,
+                &mut bases.query,
+            ),
+        ];
+        for (genome, name, size, strand, range, bases) in sides {
+            if let Some(known) = genome.size(name).filter(|known| *known != size) {
+                return Err(ChainError::Unsupported {
+                    msg: format!(
+                        "chain {} says that {} has {size} bases, but the genome has {known}",
+                        chain.id,
+                        String::from_utf8_lossy(name)
+                    )
+                    .into(),
+                });
+            }
+            genome.read_stranded(name, range.clone(), strand == Strand::Minus, bases)?;
+        }
+        Ok(())
     }
 }
 

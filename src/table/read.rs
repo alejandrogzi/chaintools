@@ -11,21 +11,22 @@ use std::sync::Arc;
 
 use bytes::{Buf, Bytes};
 use parquet::column::reader::ColumnReaderImpl;
-use parquet::data_type::{ByteArray, ByteArrayType, DataType, Int32Type, Int64Type};
+use parquet::data_type::{BoolType, ByteArray, ByteArrayType, DataType, Int32Type, Int64Type};
 use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader, RowGroupMetaData};
 use parquet::file::reader::{ChunkReader, Length};
 use parquet::file::serialized_reader::SerializedPageReader;
 use parquet::file::statistics::Statistics;
-use parquet::schema::parser::parse_message_type;
 use parquet::schema::types::SchemaDescriptor;
 use rayon::prelude::*;
 
 use super::{
-    COMMENTS_KEY, Place, SCHEMA, SUMS_KEY, VERSION, VERSION_KEY, at, damaged, table_error, tile_of,
+    COMMENTS_KEY, FOOTER_KEY, LAYER_KEY, Layer, NET_COMMENTS_KEY, NetInfo, Place, Places, SUMS_KEY,
+    SynClass, VERSION, VERSION_KEY, at, damaged, footer_sum, schema, table_error, tile_of,
 };
+use crate::model::cut::Cut;
 use crate::{Block, ChainError, OwnedChain, Strand};
 
-/// The columns of a table, in their order.
+/// The columns of a table, in their order. The last four are only in the net layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Column {
     RName,
@@ -51,6 +52,10 @@ pub enum Column {
     Size,
     Dr,
     Dq,
+    NetLevel,
+    SynClass,
+    IsRbest,
+    FillScore,
 }
 
 /// The chains of one species.
@@ -58,6 +63,7 @@ pub struct Table {
     path: PathBuf,
     file: File,
     metadata: ParquetMetaData,
+    layer: Layer,
     /// The checksums of the comments and of each column of each group.
     sums: Vec<u32>,
 }
@@ -113,6 +119,7 @@ impl Table {
             path: path.to_owned(),
             file,
             metadata,
+            layer: Layer::Chains,
             sums: Vec::new(),
         };
         match table.value(VERSION_KEY) {
@@ -123,9 +130,16 @@ impl Table {
             }
             None => return Err(table_error(path, "not written by chaintools")),
         }
+        table.layer = match table.value(LAYER_KEY) {
+            None => Layer::Chains,
+            Some("net") => Layer::Net,
+            Some(other) => {
+                let reason = format!("this program does not know the layer {other:?}");
+                return Err(table_error(path, reason));
+            }
+        };
         // Another program can have written it again, with other types.
-        let schema = parse_message_type(SCHEMA).map_err(&error)?;
-        let wanted = SchemaDescriptor::new(Arc::new(schema));
+        let wanted = SchemaDescriptor::new(schema(table.layer).map_err(&error)?);
         let columns = table.metadata.file_metadata().schema_descr();
         let same = columns.num_columns() == wanted.num_columns()
             && columns
@@ -174,6 +188,43 @@ impl Table {
         rows == Some(file.num_rows())
             && self.sums.len() == 1 + groups.len() * file.schema_descr().num_columns()
             && self.sums[0] == crc32fast::hash(comments.as_bytes())
+            && self.footer_is_sound()
+    }
+
+    /// Whether the footer is as it was written. The checksums of the columns say
+    /// nothing of what it tells about places, by which groups of rows are skipped.
+    fn footer_is_sound(&self) -> bool {
+        if self.value(FOOTER_KEY).is_none() {
+            // chaintools 0.0.15 wrote none, but only these keys. Another one is that of
+            // the checksum with a letter changed.
+            let known = [VERSION_KEY, COMMENTS_KEY, SUMS_KEY];
+            let keys = self.metadata.file_metadata().key_value_metadata();
+            return keys.is_some_and(|keys| keys.iter().all(|pair| known.contains(&&*pair.key)));
+        }
+        let file = Whole(&self.file);
+        let sound = || {
+            if file.get_bytes(0, 4).ok()?[..] != b"PAR1"[..] {
+                return None;
+            }
+            let end = file.len().checked_sub(8)?;
+            let length = file.get_bytes(end, 4).ok()?;
+            let length = u32::from_le_bytes(length[..].try_into().ok()?);
+            let start = end.checked_sub(length.into())?;
+            let footer = file.get_bytes(start, length as usize).ok()?;
+            let (at, sum) = footer_sum(&footer)?;
+            Some(footer[at..].starts_with(sum.as_bytes()))
+        };
+        sound() == Some(true)
+    }
+
+    /// Reads the whole file and compares the checksums of all columns. The functions
+    /// here do so with every column they read; this is for other programs, which do
+    /// not know the checksums.
+    pub fn verify(&self) -> Result<(), ChainError> {
+        let groups: Vec<Group> = self.groups().collect();
+        groups.par_iter().try_for_each(|group| {
+            (0..group.metadata.num_columns()).try_for_each(|n| group.bytes(n).map(|_| ()))
+        })
     }
 
     /// The file.
@@ -181,9 +232,19 @@ impl Table {
         &self.path
     }
 
+    /// What it has: all chains, or those of a net.
+    pub fn layer(&self) -> Layer {
+        self.layer
+    }
+
     fn value(&self, key: &str) -> Option<&str> {
         let pairs = self.metadata.file_metadata().key_value_metadata()?;
         pairs.iter().find(|pair| pair.key == key)?.value.as_deref()
+    }
+
+    /// The comment lines of the net that a net layer is from.
+    pub fn net_comments(&self) -> impl Iterator<Item = &str> {
+        self.value(NET_COMMENTS_KEY).unwrap_or_default().lines()
     }
 
     /// The comment lines of the chain file, with the number of chains before each.
@@ -224,42 +285,64 @@ impl Table {
 
     /// All chains, in the order of the file they came from.
     pub fn chains(&self) -> Result<Chains, ChainError> {
-        self.collect(|_| true, None)
+        self.collect(self.groups().collect(), false, |group| {
+            Ok((group.all().to_vec(), vec![true; group.len()]))
+        })
     }
 
     /// The chains with these numbers, which are sorted, in the order of the file.
     /// `within` are places that together hold all that these chains span.
     pub fn some_chains(&self, numbers: &[u32], within: &[Place]) -> Result<Chains, ChainError> {
-        self.collect(
-            |number| numbers.binary_search(&number).is_ok(),
-            Some(within),
-        )
+        let groups = self.groups();
+        let groups = groups.filter(|group| within.iter().any(|place| group.overlaps(place)));
+        self.collect(groups.collect(), false, |group| {
+            let found = group.small_numbers(Column::Chain, &group.all())?;
+            let wanted = |row: usize| numbers.binary_search(&found[row]).is_ok();
+            let ranges = ranges(found.len(), wanted);
+            let picked = ranges.iter().cloned().flatten().map(wanted).collect();
+            Ok((ranges, picked))
+        })
     }
 
-    fn collect(
-        &self,
-        wanted: impl Fn(u32) -> bool + Sync,
-        within: Option<&[Place]>,
-    ) -> Result<Chains, ChainError> {
-        let groups: Vec<Group> = self
-            .groups()
-            .filter(|group| {
-                within.is_none_or(|places| places.iter().any(|place| group.overlaps(place)))
+    /// The chains at some places, in the order of the file, as far as they are in
+    /// the tiles of these places. [`Chains::cut`] gives the part of each at a place.
+    pub fn chains_at(&self, places: &[Place]) -> Result<Chains, ChainError> {
+        // With the base behind the end: a last block of 0 bases can be there.
+        let wider: Vec<Place> = places
+            .iter()
+            .map(|place| Place {
+                end: place.end.saturating_add(1),
+                ..place.clone()
             })
             .collect();
+        let places = Places::new(&wider);
+        let groups = self.groups().filter(|group| places.may_be_in(group));
+        self.collect(groups.collect(), true, |group| {
+            let (ranges, pieces) = places.rows(group)?;
+            Ok((ranges, pieces.iter().map(|some| !some.is_empty()).collect()))
+        })
+    }
+
+    /// The chains of the rows that `pick` picks from each group: ranges of rows, and
+    /// for each row in them whether it is wanted. `starts` if they can be cut.
+    fn collect(
+        &self,
+        groups: Vec<Group>,
+        starts: bool,
+        pick: impl Fn(&Group) -> Result<(Vec<Range<usize>>, Vec<bool>), ChainError> + Sync,
+    ) -> Result<Chains, ChainError> {
         let read: Vec<(Rows, Vec<RowOf>)> = groups
             .par_iter()
             .enumerate()
             .map(|(n, group)| {
-                let numbers = group.small_numbers(Column::Chain, &group.all())?;
-                let ranges = ranges(numbers.len(), |row| wanted(numbers[row]));
-                let rows = Rows::read(group, &ranges)?;
+                let (ranges, picked) = pick(group)?;
+                let numbers = group.small_numbers(Column::Chain, &ranges)?;
+                let rows = Rows::read(group, &ranges, starts)?;
                 let tiles = group.tiles(&ranges)?;
-                let numbers = ranges.iter().flat_map(|range| &numbers[range.clone()]);
-                let parts = numbers.zip(tiles).enumerate();
+                let parts = numbers.iter().zip(tiles).zip(picked).enumerate();
                 let parts = parts
-                    .filter(|(_, (chain, _))| wanted(**chain))
-                    .map(|(row, (&chain, tile))| RowOf {
+                    .filter(|(_, (_, picked))| *picked)
+                    .map(|(row, ((&chain, tile), _))| RowOf {
                         chain,
                         tile: tile as u32,
                         group: n as u32,
@@ -338,6 +421,67 @@ impl Chains {
         .sum()
     }
 
+    /// The header of the chain at place `n`, counted from 0, without blocks.
+    pub fn header(&self, n: usize) -> OwnedChain {
+        let first = &self.parts(n)[0];
+        self.groups[first.group as usize].header(first.row as usize)
+    }
+
+    /// The number of the chain at place `n` in the file it came from.
+    pub fn number(&self, n: usize) -> u32 {
+        self.parts(n)[0].chain
+    }
+
+    /// What the net says of the chain at place `n`, in a net layer.
+    pub fn net(&self, n: usize) -> Option<NetInfo> {
+        let first = &self.parts(n)[0];
+        let net = &self.groups[first.group as usize].net;
+        net.get(first.row as usize).copied()
+    }
+
+    /// The part of the chain at place `n` in a stretch of the reference, as
+    /// [`cut_chain`](crate::cut_chain) gives it. The chains have to be those that
+    /// [`Table::chains_at`] found for places with this stretch.
+    pub fn cut(&self, n: usize, window: Range<u32>) -> Result<Option<OwnedChain>, ChainError> {
+        let chain = self.header(n);
+        let (start, end) = (chain.reference_start, chain.reference_end);
+        if window.start <= start && end <= window.end {
+            return self.get(n).map(Some);
+        }
+        let from = window.start.max(start);
+        let to = window.end.min(end);
+        if from >= to {
+            return Ok(None);
+        }
+        let parts = self.parts(n);
+        let first = parts.partition_point(|part| part.tile < tile_of(from));
+        let tiles = tile_of(from)..=tile_of(to - 1);
+        let missing = || {
+            let reason = format!("rows of chain {} are missing", parts[0].chain);
+            table_error(&self.path, reason)
+        };
+        let mut cut = Cut::new(window);
+        let mut goes_on = false;
+        for (n, tile) in tiles.enumerate() {
+            let part = parts.get(first + n).filter(|part| part.tile == tile);
+            let part = part.ok_or_else(missing)?;
+            let rows = &self.groups[part.group as usize];
+            let row = part.row as usize;
+            let starts = rows.starts.as_ref().ok_or_else(missing)?;
+            let (mut r, mut q) = (u64::from(starts.0[row]), u64::from(starts.1[row]));
+            for (n, block) in rows.lists.row(row).enumerate() {
+                let (Ok(r_start), Ok(q_start)) = (u32::try_from(r), u32::try_from(q)) else {
+                    return Err(missing());
+                };
+                cut.block(r_start, q_start, block.size, n == 0 && goes_on);
+                r += u64::from(block.size) + u64::from(block.gap_reference);
+                q += u64::from(block.size) + u64::from(block.gap_query);
+            }
+            goes_on = rows.continues[row];
+        }
+        Ok(cut.done(&chain))
+    }
+
     /// The chain at place `n`, counted from 0.
     pub fn get(&self, n: usize) -> Result<OwnedChain, ChainError> {
         let parts = self.parts(n);
@@ -392,6 +536,10 @@ struct Rows {
     q_start: Vec<u32>,
     q_end: Vec<u32>,
     lists: Lists,
+    /// Where the first block of each row begins, if the chains are to be cut.
+    starts: Option<(Vec<u32>, Vec<u32>)>,
+    /// Of each row, in the net layer.
+    net: Vec<NetInfo>,
 }
 
 /// Text of which few values are different.
@@ -426,10 +574,18 @@ impl Names {
 }
 
 impl Rows {
-    fn read(group: &Group, ranges: &[Range<usize>]) -> Result<Self, ChainError> {
+    fn read(group: &Group, ranges: &[Range<usize>], starts: bool) -> Result<Self, ChainError> {
         let number = |column| group.small_numbers(column, ranges);
         let text = |column| Names::read(group, column, ranges);
         Ok(Rows {
+            starts: match starts {
+                true => Some((number(Column::RStart)?, number(Column::QStart)?)),
+                false => None,
+            },
+            net: match group.table.layer {
+                Layer::Net => group.net(ranges)?,
+                Layer::Chains => Vec::new(),
+            },
             continues: group.continues(ranges)?,
             id: group.numbers(Column::Id, ranges)?,
             score: group.numbers(Column::Score, ranges)?,
@@ -604,7 +760,7 @@ impl<'a> Group<'a> {
 
     /// Whether the last block of each row goes on in the next.
     pub fn continues(&self, ranges: &[Range<usize>]) -> Result<Vec<bool>, ChainError> {
-        self.column::<parquet::data_type::BoolType>(Column::Continues, ranges)
+        self.column::<BoolType>(Column::Continues, ranges)
     }
 
     /// The blocks of the rows.
@@ -667,6 +823,51 @@ impl<'a> Group<'a> {
         self.read::<T>(column, ranges, &mut Vec::new(), &mut Vec::new())
     }
 
+    /// The bytes of a column, if they are as they were written.
+    fn bytes(&self, column: usize) -> Result<Bytes, ChainError> {
+        let (start, length) = self.metadata.column(column).byte_range();
+        let bytes = Whole(&self.table.file)
+            .get_bytes(start, length as usize)
+            .map_err(at(&self.table.path))?;
+        let columns = self.metadata.num_columns();
+        if crc32fast::hash(&bytes) != self.table.sums[1 + self.number * columns + column] {
+            return Err(damaged(&self.table.path));
+        }
+        Ok(bytes)
+    }
+
+    /// What the net says of the rows. Only for a table of [`Layer::Net`].
+    pub fn net(&self, ranges: &[Range<usize>]) -> Result<Vec<NetInfo>, ChainError> {
+        let wrong = || table_error(&self.table.path, "its net information is out of range");
+        if self.table.layer != Layer::Net {
+            return Err(table_error(&self.table.path, "it is no net layer"));
+        }
+        let level = self.column::<Int32Type>(Column::NetLevel, ranges)?;
+        let class = self.column::<Int32Type>(Column::SynClass, ranges)?;
+        let score = self.numbers(Column::FillScore, ranges)?;
+        let mut known = Vec::new();
+        let rbest = self.read::<BoolType>(Column::IsRbest, ranges, &mut known, &mut Vec::new())?;
+        let mut rbest = rbest.into_iter();
+        let mut all = Vec::with_capacity(level.len());
+        for (((level, class), fill_score), known) in level.iter().zip(class).zip(score).zip(known) {
+            let is_rbest = match known {
+                0 => None,
+                _ => Some(rbest.next().ok_or_else(wrong)?),
+            };
+            let class = u8::try_from(class).ok().and_then(SynClass::from_number);
+            all.push(NetInfo {
+                net_level: u16::try_from(*level).map_err(|_| wrong())?,
+                syn_class: class.ok_or_else(wrong)?,
+                is_rbest,
+                fill_score,
+            });
+        }
+        if all.len() != level.len() {
+            return Err(wrong());
+        }
+        Ok(all)
+    }
+
     fn read<T: DataType>(
         &self,
         column: Column,
@@ -681,14 +882,8 @@ impl<'a> Group<'a> {
             return Ok(values);
         }
         let metadata = self.metadata.column(column as usize);
-        let (start, length) = metadata.byte_range();
-        let bytes = Whole(&self.table.file)
-            .get_bytes(start, length as usize)
-            .map_err(&error)?;
-        let columns = self.metadata.num_columns();
-        if crc32fast::hash(&bytes) != self.table.sums[1 + self.number * columns + column as usize] {
-            return Err(damaged(&self.table.path));
-        }
+        let (start, _) = metadata.byte_range();
+        let bytes = self.bytes(column as usize)?;
         let chunk = Chunk { start, bytes };
         let pages = SerializedPageReader::new(Arc::new(chunk), metadata, self.len(), None)
             .map_err(&error)?;

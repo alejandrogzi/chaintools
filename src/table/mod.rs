@@ -32,20 +32,48 @@
 //!
 //! Chains come back from the table in their order and with their comments, so the
 //! text of a usual chain file is the same again, byte for byte.
+//!
+//! ## The net layer
+//!
+//! A species can have a second table, `net_chains.parquet`: the parts of its chains
+//! that a net uses, cut out as `netChainSubset -splitOnInsert` does. It is made in
+//! the same way, with a "chain" for each part in the order of the net, and four more
+//! columns:
+//!
+//! | column | what it is |
+//! |---|---|
+//! | `net_level` | 1 at the top of the net, 2 in a gap of that, and so on |
+//! | `syn_class` | type of the fill: 1 top, 2 syn, 3 inv, 4 nonSyn; 0 if the net has none |
+//! | `is_rbest` | whether the part is in the reciprocal best net too; null if that is not known |
+//! | `fill_score` | score of the whole fill, while `score` is that of the part |
+//!
+//! `id` is that of the chain, so several parts can have the same. No two parts share
+//! a base of the reference; the [`Writer`] checks it.
 
 mod ask;
+mod net;
 mod read;
+mod reader;
+#[cfg(feature = "sequence")]
+mod segments;
 mod store;
 mod write;
 
 pub use ask::{Depth, Hit, Hits, Place, Places, Stretch, on_plus};
+pub use net::{Layer, NetInfo, NetInfos, SynClass, read_net_info};
 pub use read::{Chains, Column, Group, Lists, Table};
-pub use store::{Store, species_file};
+pub use reader::{NetLayerReader, TableReader};
+#[cfg(feature = "sequence")]
+pub use segments::{AlignedSegment, AlignedSegmentIter, PlacedSet, SegmentSets};
+pub use store::{Store, layer_file, species_file};
 pub use write::{Part, Writer};
 
 use std::path::Path;
+use std::sync::Arc;
 
 use parquet::errors::ParquetError;
+use parquet::schema::parser::parse_message_type;
+use parquet::schema::types::Type;
 
 use crate::ChainError;
 
@@ -60,7 +88,16 @@ const COMMENTS_KEY: &str = "chaintools.comments";
 /// Key with checksums, CRC-32 as 8 digits each: of the comments, and of the bytes of
 /// each column of each group of rows in their order.
 const SUMS_KEY: &str = "chaintools.crc32";
+/// Key with the [`Layer`], if it is not that of the chains.
+const LAYER_KEY: &str = "chaintools.layer";
 
+/// The comment lines of the net, in a net layer.
+const NET_COMMENTS_KEY: &str = "chaintools.net_comments";
+/// Key with the CRC-32 of the footer of the file, in which these keys are and where
+/// everything is, as 8 digits. It is that of the footer with zeros for them.
+const FOOTER_KEY: &str = "chaintools.footer";
+
+/// The columns; those of the net layer after them.
 const SCHEMA: &str = "message chains {
   required binary r_name (STRING);
   required int32 tile;
@@ -85,7 +122,31 @@ const SCHEMA: &str = "message chains {
   required group size (LIST) { repeated group list { required int32 element (INTEGER(32,false)); } }
   required group dr (LIST) { repeated group list { required int32 element (INTEGER(32,false)); } }
   required group dq (LIST) { repeated group list { required int32 element (INTEGER(32,false)); } }
-}";
+";
+const NET_SCHEMA: &str = "  required int32 net_level (INTEGER(16,false));
+  required int32 syn_class (INTEGER(8,false));
+  optional boolean is_rbest;
+  required int64 fill_score;
+";
+
+/// The columns of a layer.
+fn schema(layer: Layer) -> parquet::errors::Result<Arc<Type>> {
+    let net = if layer == Layer::Net { NET_SCHEMA } else { "" };
+    parse_message_type(&format!("{SCHEMA}{net}}}")).map(Arc::new)
+}
+
+/// The checksum in a footer: where it is, and what it has to be there.
+fn footer_sum(footer: &[u8]) -> Option<(usize, String)> {
+    let key = memchr::memmem::rfind(footer, FOOTER_KEY.as_bytes())?;
+    // Between key and value are a byte for the field and one for the length.
+    let at = key + FOOTER_KEY.len() + 2;
+    let after = footer.get(at + 8..)?;
+    let mut sum = crc32fast::Hasher::new();
+    sum.update(&footer[..at]);
+    sum.update(&[b'0'; 8]);
+    sum.update(after);
+    Some((at, format!("{:08x}", sum.finalize())))
+}
 
 /// The tile of a position.
 #[inline]

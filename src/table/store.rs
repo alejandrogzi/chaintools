@@ -7,11 +7,9 @@ use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
 
-use super::{Table, table_error};
+use super::{Layer, Table, table_error};
 use crate::ChainError;
 
-/// Name of the file in the folder of a species.
-const FILE: &str = "chains.parquet";
 /// What the names of the folders begin with. DuckDB, Spark, Polars and others make
 /// a column `sp` of it.
 const PREFIX: &str = "sp=";
@@ -26,6 +24,11 @@ pub struct Store {
 ///
 /// The name can have letters, digits, `.`, `-` and `_`.
 pub fn species_file(store: &Path, species: &str) -> Result<PathBuf, ChainError> {
+    layer_file(store, species, Layer::Chains)
+}
+
+/// The file for a layer of a species in the store `store`.
+pub fn layer_file(store: &Path, species: &str, layer: Layer) -> Result<PathBuf, ChainError> {
     let usual = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
     if species.is_empty() || !species.chars().all(usual) {
         return Err(ChainError::Unsupported {
@@ -35,7 +38,7 @@ pub fn species_file(store: &Path, species: &str) -> Result<PathBuf, ChainError> 
             .into(),
         });
     }
-    Ok(store.join(format!("{PREFIX}{species}")).join(FILE))
+    Ok(store.join(format!("{PREFIX}{species}")).join(layer.file()))
 }
 
 impl Store {
@@ -43,10 +46,29 @@ impl Store {
     ///
     /// With `only`, just the species of these names, in this order.
     pub fn open(path: &Path, only: Option<&[String]>) -> Result<Self, ChainError> {
-        let files = Self::files(path, only)?;
+        Self::open_layer(path, Layer::Chains, only)
+    }
+
+    /// The same for a layer. Species without it are left out.
+    pub fn open_layer(
+        path: &Path,
+        layer: Layer,
+        only: Option<&[String]>,
+    ) -> Result<Self, ChainError> {
+        let files = Self::layer_files(path, layer, only)?;
         let species: Vec<(String, Table)> = files
             .into_par_iter()
-            .map(|(name, file)| Ok((name, Table::open(&file)?)))
+            .map(|(name, file)| {
+                let table = Table::open(&file)?;
+                if table.layer() != layer {
+                    let reason = format!(
+                        "it is of the layer `{}`, not `{layer}`: choose it with --layer",
+                        table.layer()
+                    );
+                    return Err(table_error(&file, reason));
+                }
+                Ok((name, table))
+            })
             .collect::<Result<_, ChainError>>()?;
         let store = Store { species };
         store.same_reference(path)?;
@@ -56,6 +78,15 @@ impl Store {
     /// The names of the species in it and their files.
     pub fn files(
         path: &Path,
+        only: Option<&[String]>,
+    ) -> Result<Vec<(String, PathBuf)>, ChainError> {
+        Self::layer_files(path, Layer::Chains, only)
+    }
+
+    /// The names of the species that have a layer, and the files of it.
+    pub fn layer_files(
+        path: &Path,
+        layer: Layer,
         only: Option<&[String]>,
     ) -> Result<Vec<(String, PathBuf)>, ChainError> {
         let mut files = Vec::new();
@@ -71,7 +102,7 @@ impl Store {
             for entry in entries {
                 let name = entry?.file_name();
                 if let Some(name) = name.to_str().and_then(|name| name.strip_prefix(PREFIX)) {
-                    let file = path.join(format!("{PREFIX}{name}")).join(FILE);
+                    let file = path.join(format!("{PREFIX}{name}")).join(layer.file());
                     if file.is_file() {
                         files.push((name.to_owned(), file));
                     }
@@ -83,7 +114,11 @@ impl Store {
             let mut some = Vec::with_capacity(only.len());
             for wanted in only {
                 let Some(found) = files.iter().find(|(name, _)| name == wanted) else {
-                    return Err(table_error(path, format!("it has no species {wanted:?}")));
+                    let mut reason = format!("it has no species {wanted:?}");
+                    if layer == Layer::Net {
+                        reason.push_str(" with a net layer");
+                    }
+                    return Err(table_error(path, reason));
                 };
                 if some.contains(found) {
                     return Err(table_error(path, format!("{wanted:?} is asked for twice")));
@@ -93,7 +128,13 @@ impl Store {
             files = some;
         }
         if files.is_empty() {
-            let reason = "it has no species. `chaintools convert --to table` adds them";
+            let reason = match layer {
+                Layer::Chains => "it has no species. `chaintools convert --to table` adds them",
+                Layer::Net => {
+                    "it has no species with a net layer. \
+                     `chaintools convert --to table --layer net` adds it"
+                }
+            };
             return Err(table_error(path, reason));
         }
         Ok(files)

@@ -5,7 +5,8 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write as _};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
@@ -18,12 +19,12 @@ use parquet::data_type::{BoolType, ByteArray, ByteArrayType, DataType, Int32Type
 use parquet::file::metadata::KeyValue;
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterPropertiesPtr};
 use parquet::file::writer::{SerializedFileWriter, SerializedPageWriter, TrackedWrite};
-use parquet::schema::parser::parse_message_type;
 use parquet::schema::types::{ColumnPath, SchemaDescPtr};
 use rayon::prelude::*;
 
 use super::{
-    COMMENTS_KEY, SCHEMA, SUMS_KEY, TILE_BITS, VERSION, VERSION_KEY, at, table_error, tile_of,
+    COMMENTS_KEY, FOOTER_KEY, LAYER_KEY, Layer, NET_COMMENTS_KEY, NetInfo, SUMS_KEY, TILE_BITS,
+    VERSION, VERSION_KEY, at, footer_sum, schema, table_error, tile_of,
 };
 use crate::{Block, ChainError, OwnedChainHeader, Strand};
 
@@ -80,6 +81,8 @@ pub struct Part {
     dq: Vec<i32>,
     /// Comment lines, with the number of chains of this part before them.
     comments: Vec<(usize, Vec<u8>)>,
+    /// Of each chain, for the net layer.
+    net: Vec<NetInfo>,
 }
 
 impl Part {
@@ -146,6 +149,17 @@ impl Part {
         });
         self.cut(head, header.reference_start, header.query_start, blocks);
         Ok(())
+    }
+
+    /// The ids of its chains, in their order.
+    pub fn ids(&self) -> impl ExactSizeIterator<Item = u64> + '_ {
+        self.heads.iter().map(|head| head.id)
+    }
+
+    /// Adds what the net says of the next chain, for a [`Writer`] of the net layer.
+    /// This can be done right behind each chain, or for all of them at the end.
+    pub fn net(&mut self, info: NetInfo) {
+        self.net.push(info);
     }
 
     /// Cuts the blocks of a chain at the borders of the tiles.
@@ -247,9 +261,27 @@ struct Key {
 #[derive(Default)]
 pub struct Writer {
     parts: Vec<Part>,
+    layer: Layer,
+    net_comments: Vec<String>,
 }
 
 impl Writer {
+    /// For a table of this layer. That of the net takes the parts of chains in the
+    /// order of the net, each with its [`NetInfo`].
+    pub fn new(layer: Layer) -> Self {
+        Writer {
+            parts: Vec::new(),
+            layer,
+            net_comments: Vec::new(),
+        }
+    }
+
+    /// The comment lines of the net, for a table of the net layer. Each begins with
+    /// `#`, and none has a newline.
+    pub fn net_comments(&mut self, lines: Vec<String>) {
+        self.net_comments = lines;
+    }
+
     /// Adds the next chains of the file.
     pub fn add(&mut self, part: Part) {
         self.parts.push(part);
@@ -268,6 +300,7 @@ impl Writer {
         let part_path = Path::new(&part_path);
         let file = File::create_new(part_path).map_err(|error| table_error(path, error))?;
         let done = self.write(file, path).and_then(|counts| {
+            seal(part_path).map_err(|error| table_error(path, error))?;
             std::fs::rename(part_path, path)?;
             Ok(counts)
         });
@@ -320,6 +353,11 @@ impl Writer {
             return Err(table_error(path, "too many chains for one table"));
         }
 
+        if self.layer == Layer::Net {
+            self.check_net(&names, &places)
+                .map_err(|reason| table_error(path, reason))?;
+        }
+
         let mut keys: Vec<Key> = (0..self.parts.len())
             .into_par_iter()
             .flat_map_iter(|n| {
@@ -336,11 +374,19 @@ impl Writer {
             .collect();
         keys.par_sort_unstable();
 
-        let schema = Arc::new(parse_message_type(SCHEMA).map_err(&error)?);
+        let schema = schema(self.layer).map_err(&error)?;
         let properties = properties().map_err(&error)?;
         let mut writer =
             SerializedFileWriter::new(file, schema, properties.clone()).map_err(&error)?;
         writer.append_key_value_metadata(KeyValue::new(VERSION_KEY.into(), VERSION.to_owned()));
+        if self.layer != Layer::Chains {
+            let layer = self.layer.to_string();
+            writer.append_key_value_metadata(KeyValue::new(LAYER_KEY.into(), layer));
+            if !self.net_comments.is_empty() {
+                let lines = self.net_comments.join("\n");
+                writer.append_key_value_metadata(KeyValue::new(NET_COMMENTS_KEY.into(), lines));
+            }
+        }
         let mut sums = format!("{:08x}", crc32fast::hash(comments.as_bytes()));
         if !comments.is_empty() {
             writer.append_key_value_metadata(KeyValue::new(COMMENTS_KEY.into(), comments));
@@ -363,8 +409,49 @@ impl Writer {
             }
         }
         writer.append_key_value_metadata(KeyValue::new(SUMS_KEY.into(), sums));
+        writer.append_key_value_metadata(KeyValue::new(FOOTER_KEY.into(), "0".repeat(8)));
         writer.close().map_err(&error)?;
         Ok((chains as u64, keys.len() as u64))
+    }
+
+    /// Whether every chain has what the net says of it, and no two of them share a
+    /// base of the reference. `places` are those of the names of each part in `names`.
+    fn check_net(&self, names: &[&[u8]], places: &[Vec<u32>]) -> Result<(), String> {
+        let is_comment = |line: &String| line.starts_with('#') && !line.contains('\n');
+        if !self.net_comments.iter().all(is_comment) {
+            return Err("a comment of the net is not a line that starts with #".to_owned());
+        }
+        let mut spans = Vec::new();
+        for (part, places) in self.parts.iter().zip(places) {
+            if part.net.len() != part.heads.len() {
+                return Err(format!(
+                    "there is net information for {} chains, not for {}",
+                    part.net.len(),
+                    part.heads.len()
+                ));
+            }
+            spans.extend(part.heads.iter().map(|head| {
+                let name = places[head.r_name as usize];
+                (name, head.r_start, head.r_end, head.id)
+            }));
+        }
+        spans.par_sort_unstable();
+        let overlap = spans
+            .windows(2)
+            .find(|two| two[0].0 == two[1].0 && two[1].1 < two[0].2);
+        overlap.map_or(Ok(()), |two| {
+            let part = |(_, start, end, id): (u32, u32, u32, u64)| {
+                format!("{}-{end} of chain {id}", u64::from(start) + 1)
+            };
+            Err(format!(
+                "{}:{} and {} overlap. The net layer takes the parts of chains that a net \
+                 uses, and cuts them where another chain fills a gap: \
+                 `netools subset --split-on-insert`",
+                String::from_utf8_lossy(names[two[0].0 as usize]),
+                part(two[0]),
+                part(two[1])
+            ))
+        })
     }
 
     /// Divides the rows into groups.
@@ -489,11 +576,43 @@ impl Writer {
                 }
                 encoder.column::<Int32Type>(&values, Some(&defined), Some(&repeated))?;
             }
+            if self.layer == Layer::Net {
+                let infos = rows
+                    .iter()
+                    .map(|(part, row, _)| part.net[row.head as usize]);
+                let infos: Vec<NetInfo> = infos.collect();
+                let number = |of: fn(&NetInfo) -> i32| infos.iter().map(of).collect::<Vec<_>>();
+                encoder.flat::<Int32Type>(&number(|info| i32::from(info.net_level)))?;
+                encoder.flat::<Int32Type>(&number(|info| info.syn_class as i32))?;
+                let known = infos.iter().map(|info| i16::from(info.is_rbest.is_some()));
+                let known: Vec<i16> = known.collect();
+                let rbest: Vec<bool> = infos.iter().filter_map(|info| info.is_rbest).collect();
+                encoder.column::<BoolType>(&rbest, Some(&known), None)?;
+                let scores: Vec<i64> = infos.iter().map(|info| info.fill_score).collect();
+                encoder.flat::<Int64Type>(&scores)?;
+            }
             Ok(())
         };
         encode().map_err(at(path))?;
         Ok(encoder.done)
     }
+}
+
+/// Puts the checksum of the footer into the place that was kept for it.
+fn seal(path: &Path) -> std::io::Result<()> {
+    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    // The file ends with the footer, its length and the letters `PAR1`.
+    let end = file.seek(SeekFrom::End(-8))?;
+    let mut length = [0; 4];
+    file.read_exact(&mut length)?;
+    let length = u32::from_le_bytes(length);
+    let start = file.seek(SeekFrom::Start(end - u64::from(length)))?;
+    let mut footer = vec![0; length as usize];
+    file.read_exact(&mut footer)?;
+    let (at, sum) = footer_sum(&footer)
+        .ok_or_else(|| std::io::Error::other("no place for the checksum of the footer"))?;
+    file.seek(SeekFrom::Start(start + at as u64))?;
+    file.write_all(sum.as_bytes())
 }
 
 /// Encodes one column after the other.
@@ -541,11 +660,19 @@ fn properties() -> parquet::errors::Result<WriterPropertiesPtr> {
         .set_max_row_group_row_count(None)
         .set_dictionary_enabled(false)
         .set_encoding(Encoding::BYTE_STREAM_SPLIT)
-        .set_column_encoding("continues".into(), Encoding::PLAIN);
+        .set_column_encoding("continues".into(), Encoding::PLAIN)
+        .set_column_encoding("is_rbest".into(), Encoding::PLAIN);
     for name in ["tile", "r_start"] {
         properties = properties.set_column_encoding(name.into(), Encoding::DELTA_BINARY_PACKED);
     }
-    for name in ["r_name", "r_strand", "q_name", "q_strand"] {
+    for name in [
+        "r_name",
+        "r_strand",
+        "q_name",
+        "q_strand",
+        "net_level",
+        "syn_class",
+    ] {
         properties = properties
             .set_column_encoding(name.into(), Encoding::PLAIN)
             .set_column_dictionary_enabled(name.into(), true);
