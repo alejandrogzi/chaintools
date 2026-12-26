@@ -64,6 +64,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The package names Apache-2.0 as its licence, as the `LICENSE` file and the source files already did. `Cargo.toml` said MIT.
 - **An output called `x.gz` is compressed without `--gzip`.** Up to 0.0.14 it was
   plain text under that name; `--compress none` still writes that.
 - `--gzip` is short for `--compress gzip` and writes BGZF at level 6 instead of
