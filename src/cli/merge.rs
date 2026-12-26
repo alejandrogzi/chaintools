@@ -179,7 +179,10 @@ where
 {
     let encoding = args.compression.encoding(Some(&args.out_chain))?;
     let inputs = collect_input_paths(&args)?;
-    validate_input_paths(&args.out_chain, &inputs)?;
+    let paths = inputs.iter().map(|path| ("chain", Some(&**path)));
+    let list = ("list", args.file.as_deref());
+    let paths: Vec<_> = paths.chain([list]).collect();
+    super::validate_distinct_paths("--out-chain", &args.out_chain, &paths)?;
 
     log::info!(
         "merge: {} input file(s) -> {}",
@@ -284,70 +287,6 @@ fn collect_input_paths(args: &MergeArgs) -> Result<Vec<PathBuf>, CliError> {
     }
 
     Ok(paths)
-}
-
-/// Validates that output path differs from all input paths.
-///
-/// Ensures the output chain file is not the same as any input file.
-///
-/// # Arguments
-///
-/// * `out_chain` - Output chain path
-/// * `inputs` - Input chain paths
-///
-/// # Output
-///
-/// Returns `Ok(())` if valid or `Err(CliError)` if output matches an input
-fn validate_input_paths(out_chain: &Path, inputs: &[PathBuf]) -> Result<(), CliError> {
-    let output = normalize_output_path(out_chain)?;
-
-    for input in inputs {
-        let normalized_input = normalize_existing_path(input)?;
-        if normalized_input == output {
-            return Err(CliError::Message(format!(
-                "--out-chain must not be the same path as input chain {}",
-                input.display()
-            )));
-        }
-    }
-
-    Ok(())
-}
-
-/// Normalizes an existing input path to its canonical form.
-///
-/// # Arguments
-///
-/// * `path` - Input path to normalize
-///
-/// # Output
-///
-/// Returns `Ok(PathBuf)` with the canonical path or `Err(CliError)` on failure
-fn normalize_existing_path(path: &Path) -> Result<PathBuf, CliError> {
-    std::fs::canonicalize(path).map_err(CliError::from)
-}
-
-/// Normalizes an output path (which may not exist yet).
-///
-/// If the path exists, canonicalizes it. Otherwise, resolves relative to current directory.
-///
-/// # Arguments
-///
-/// * `path` - Output path to normalize
-///
-/// # Output
-///
-/// Returns `Ok(PathBuf)` with the normalized path or `Err(CliError)` on failure
-fn normalize_output_path(path: &Path) -> Result<PathBuf, CliError> {
-    if path.exists() {
-        return normalize_existing_path(path);
-    }
-
-    if path.is_absolute() {
-        return Ok(path.to_path_buf());
-    }
-
-    Ok(std::env::current_dir()?.join(path))
 }
 
 /// Returns the directory containing the output chain file.

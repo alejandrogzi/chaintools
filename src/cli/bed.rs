@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use chaintools::{Block, ChainError, OwnedChainHeader, Strand, StreamingReader};
 use clap::{Args, ValueEnum};
@@ -160,7 +160,10 @@ where
     let encoding = args.compression.encoding(args.out_bed.as_deref())?;
     let inputs = collect_input_paths(&args)?;
     if let Some(out_bed) = &args.out_bed {
-        validate_output_path(out_bed, &inputs)?;
+        let inputs = inputs.iter().map(|path| ("chain", Some(&**path)));
+        let list = ("list", args.file.as_deref());
+        let inputs: Vec<_> = inputs.chain([list]).collect();
+        super::validate_distinct_paths("--out-bed", out_bed, &inputs)?;
     }
 
     let input_desc = if inputs.is_empty() {
@@ -513,45 +516,6 @@ fn collect_input_paths(args: &BedArgs) -> Result<Vec<PathBuf>, CliError> {
     }
 
     Ok(paths)
-}
-
-fn validate_output_path(out_bed: &Path, inputs: &[PathBuf]) -> Result<(), CliError> {
-    if inputs.is_empty() {
-        return Ok(());
-    }
-
-    let output = normalize_output_path(out_bed)?;
-    for input in inputs {
-        let normalized_input = normalize_existing_path(input)?;
-        if normalized_input == output {
-            return Err(CliError::Message(format!(
-                "--out-bed must not be the same path as input chain {}",
-                input.display()
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn normalize_existing_path(path: &Path) -> Result<PathBuf, CliError> {
-    Ok(std::fs::canonicalize(path)?)
-}
-
-fn normalize_output_path(path: &Path) -> Result<PathBuf, CliError> {
-    if path.exists() {
-        return Ok(std::fs::canonicalize(path)?);
-    }
-
-    let parent = path.parent().unwrap_or_else(|| Path::new(""));
-    let parent = if parent.as_os_str().is_empty() {
-        std::env::current_dir()?
-    } else {
-        std::fs::canonicalize(parent)?
-    };
-    let file_name = path
-        .file_name()
-        .ok_or_else(|| CliError::Message(format!("invalid --out-bed path {}", path.display())))?;
-    Ok(parent.join(file_name))
 }
 
 fn to_bed_strand(strand: Strand) -> genepred::Strand {

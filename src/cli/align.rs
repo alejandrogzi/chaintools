@@ -20,7 +20,7 @@ use super::convert::{ConvertArgs, ConvertTarget, for_each_chain};
 
 /// Chains are collected until they have so many blocks and segments; then their
 /// alignments are written on all threads.
-const AT_ONCE: usize = 1 << 21;
+const AT_ONCE: usize = if cfg!(test) { 16 } else { 1 << 21 };
 
 /// Options for the formats with aligned bases, and for the layers of a store.
 #[derive(Debug, Default, Args)]
@@ -386,4 +386,43 @@ fn places<R>(
         "tables, --region and --bed require chaintools to be built with the `table` feature"
             .to_owned(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+
+    #[derive(Parser)]
+    struct Command {
+        #[command(flatten)]
+        args: ConvertArgs,
+    }
+
+    /// Chains are written in rounds, which are small in this test. PAF has nothing but
+    /// the lines of each chain, so all chains give what each gives alone.
+    #[test]
+    fn rounds_give_what_the_chains_give_one_by_one() {
+        let data = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/net");
+        let (r, q) = (format!("{data}/r.2bit"), format!("{data}/q.2bit"));
+        let words = ["convert", "--to", "paf", "-r", &r, "-q", &q];
+        let run = |mut text: &[u8]| {
+            let args = Command::try_parse_from(words).unwrap().args;
+            let mut out = Vec::new();
+            super::super::convert::run(args, &mut text, &mut out, &mut Vec::new()).unwrap();
+            out
+        };
+        let text = std::fs::read_to_string(format!("{data}/in.chain")).unwrap();
+        let chains: Vec<&str> = text.split_inclusive("\n\n").collect();
+        let blocks = text
+            .lines()
+            .filter(|line| line.starts_with(|c: char| c.is_ascii_digit()));
+        assert!(chains.len() > 20 && blocks.count() > 4 * AT_ONCE);
+        let one_by_one: Vec<u8> = chains
+            .iter()
+            .flat_map(|chain| run(chain.as_bytes()))
+            .collect();
+        assert!(one_by_one.len() > 1000 && run(text.as_bytes()) == one_by_one);
+    }
 }

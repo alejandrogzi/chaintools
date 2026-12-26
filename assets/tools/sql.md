@@ -51,6 +51,7 @@ chaintools sql --store store -o result.tsv.gz < question.sql
 | `-r, --region <REGION>` | Only what touches this sequence or region, as in [query](query.md). Can be given several times |
 | `-b, --bed <PATH>` | Only what touches a place of a BED file |
 | `--memory <SIZE>` | Memory that DuckDB may use, like `8GB`. What does not fit goes to the folder for temporary files, which `TMPDIR` can name |
+| `--no-verify` | Do not compare the checksums of the tables first |
 | `-o, --output <PATH>` | Text with tabs, compressed if the name ends in `.gz`, `.bgz` or `.zst` |
 
 The result of the last statement is written, with the names of the columns in the first line and `.` for NULL. `COPY (...) TO 'result.parquet'` writes other formats.
@@ -133,7 +134,7 @@ Three things to know:
 
 ## Places and the net layer
 
-With `--region` or `--bed` the views have only the chains and blocks that touch a place, whole, and the view `places` has these places: `r_name`, `r_start`, `r_end`, `name`.
+With `--region` or `--bed` the views have only the chains and blocks that touch a place, whole, and the table `places` has these places: `r_name`, `r_start`, `r_end`, `name`.
 
 With `--layer net` the views show the [parts of chains that a net uses](convert.md#the-net-layer) instead of all chains, so a "chain" is such a part. `chains` and `blocks` have five columns more:
 
@@ -144,7 +145,7 @@ With `--layer net` the views show the [parts of chains that a net uses](convert.
 | `is_rbest` | Whether the part is in the reciprocal best net too; NULL if that is not known |
 | `fill_score` | Score of the whole fill |
 
-DuckDB does not check the checksums of a table. The files of the net layer are checked before the question is asked, those of all chains, which are larger, are not; [`convert --to chain`](convert.md#table) does so.
+DuckDB does not know the checksums of a table, so `sql` reads all tables that it asks once and compares them first. A damaged table is an error. For many questions to large tables on a slow disk, `--no-verify` leaves this out.
 
 ## First steps
 

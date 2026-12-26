@@ -26,6 +26,8 @@ pub struct SegmentSets<'a> {
     next: usize,
     max_gap: Option<u32>,
     sort: bool,
+    /// `BASES`, but for tests.
+    most: u64,
 }
 
 impl<'a> SegmentSets<'a> {
@@ -42,6 +44,7 @@ impl<'a> SegmentSets<'a> {
             next: 0,
             max_gap,
             sort,
+            most: BASES,
         }
     }
 
@@ -51,7 +54,7 @@ impl<'a> SegmentSets<'a> {
         let mut bases = 0;
         while let Some(place) = self.places.get(self.next) {
             bases += u64::from(place.end - place.start);
-            if bases > BASES && self.next > first {
+            if bases > self.most && self.next > first {
                 break;
             }
             self.next += 1;
@@ -223,5 +226,69 @@ impl Iterator for AlignedSegmentIter<'_> {
             self.sets.next = self.sets.places.len();
         }
         Some(read)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::StreamingReader;
+    use crate::seq::align::Segment;
+    use crate::table::{Layer, Part, Writer};
+
+    /// Places are only parted into groups for the sake of memory.
+    #[test]
+    fn groups_of_places_give_what_all_at_once_give() {
+        let text = include_bytes!("../../tests/data/net/in.chain");
+        let mut reader = StreamingReader::new(&text[..]);
+        let (mut writer, mut part) = (Writer::new(Layer::Chains), Part::default());
+        while let Some(header) = reader.next_header().unwrap() {
+            let blocks = reader.read_blocks(header.offset).unwrap();
+            part.chain(&header, &blocks).unwrap();
+        }
+        writer.add(part);
+        let name = format!("chaintools-segments-{}.parquet", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        writer.finish(&path).unwrap();
+        let table = Table::open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        // Many small places, with something between any two.
+        let sequences = table.sequences().unwrap().into_iter();
+        let places: Vec<Place> = sequences
+            .flat_map(|(name, size)| {
+                (0..size / 50).map(move |n| Place {
+                    name: name.clone(),
+                    start: 50 * n,
+                    end: 50 * n + 49,
+                })
+            })
+            .collect();
+        let read = |most: u64, sort: bool| {
+            let mut sets = SegmentSets::new(&table, places.clone(), None, sort);
+            sets.most = most;
+            let (mut number, mut all) = (0, Vec::new());
+            for set in sets {
+                let set = set.unwrap();
+                number += 1;
+                for n in 0..set.segments.len() {
+                    let (chain, _, segment) = set.segments.get(n);
+                    let Segment {
+                        reference, query, ..
+                    } = segment.clone();
+                    all.push((set.chains[chain].0, reference, query));
+                }
+            }
+            (number, all)
+        };
+        for sort in [false, true] {
+            let whole = read(BASES, sort);
+            assert!(whole.0 == 1 && whole.1.len() > 100);
+            for (most, sets) in [(1, places.len()), (200, places.len().div_ceil(4))] {
+                let some = read(most, sort);
+                assert!(some.0 >= sets, "{} sets", some.0);
+                assert!(some.1 == whole.1, "{most} bases at once");
+            }
+        }
     }
 }

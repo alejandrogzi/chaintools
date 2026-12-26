@@ -194,7 +194,18 @@ where
         &[("input chain", args.chain.as_deref())],
     )?;
     if let Some(output) = &args.output {
-        super::validate_distinct_paths("--output", output, args.chain.as_deref())?;
+        let inputs = [
+            ("chain", args.chain.as_deref()),
+            ("reference", Some(reference)),
+            ("query", Some(query)),
+            ("BED", args.align.bed.as_deref()),
+        ];
+        super::validate_distinct_paths("--output", output, &inputs)?;
+        #[cfg(feature = "table")]
+        if let (true, Some(input)) = (args.is_from_table(), &args.chain) {
+            // Which table of a store it is shows only when it is opened.
+            super::table::one_table(&args, input)?;
+        }
     }
 
     let input_desc = args

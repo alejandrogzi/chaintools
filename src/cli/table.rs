@@ -121,6 +121,15 @@ impl PlaceArgs {
         open_store(&self.store, self.layer, self.species.as_deref())
     }
 
+    /// Fails if the output is a table of the store or the BED file.
+    pub fn check_output(&self, store: &Store, output: Option<&Path>) -> Result<(), CliError> {
+        let Some(output) = output else { return Ok(()) };
+        let tables = store.species.iter();
+        let tables = tables.map(|(_, table)| ("table", Some(table.path())));
+        let inputs: Vec<_> = tables.chain([("BED", self.bed.as_deref())]).collect();
+        super::validate_distinct_paths("--output", output, &inputs)
+    }
+
     /// Whether only some places are asked for.
     pub fn is_somewhere(&self) -> bool {
         !self.region.is_empty() || self.bed.is_some()
@@ -301,7 +310,11 @@ fn to_table<R: BufRead>(args: &ConvertArgs, stdin: &mut R) -> Result<(), CliErro
             ));
         }
     };
-    super::validate_distinct_paths("--output", &output, args.chain.as_deref())?;
+    let inputs = [
+        ("chain", args.chain.as_deref()),
+        ("net", args.align.net_info.as_deref()),
+    ];
+    super::validate_distinct_paths("--output", &output, &inputs)?;
 
     let mut writer = Writer::new(layer);
     let mut infos = info.chains.iter();
@@ -410,7 +423,7 @@ fn to_chain<W: Write>(
 }
 
 /// The table of the one species that `convert` reads.
-fn one_table(args: &ConvertArgs, input: &Path) -> Result<Table, CliError> {
+pub(super) fn one_table(args: &ConvertArgs, input: &Path) -> Result<Table, CliError> {
     let only = args.species.as_ref().map(std::slice::from_ref);
     let store = Store::open_layer(input, args.align.layer.into(), only)?;
     let names: Vec<&str> = store
@@ -427,7 +440,8 @@ fn one_table(args: &ConvertArgs, input: &Path) -> Result<Table, CliError> {
     }
     let (_, table) = store.species.into_iter().next().expect("it has one");
     if let Some(output) = &args.output {
-        super::validate_distinct_paths("--output", output, Some(table.path()))?;
+        let input = [("table", Some(table.path()))];
+        super::validate_distinct_paths("--output", output, &input)?;
     }
     Ok(table)
 }
@@ -513,7 +527,7 @@ fn cut_file<R: BufRead>(
             if place.name != chain.reference_name || place.start >= chain.reference_end {
                 break;
             }
-            if let Some(part) = cut_chain(&chain, place.start..place.end) {
+            if let Some(part) = cut_chain(&chain, place.start..place.end)? {
                 parts.push((n, part));
             }
         }

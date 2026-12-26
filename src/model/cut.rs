@@ -5,6 +5,7 @@
 
 use std::ops::Range;
 
+use crate::ChainError;
 use crate::io::stream::OwnedChain;
 use crate::model::block::Block;
 
@@ -15,7 +16,7 @@ use crate::model::block::Block;
 /// which is that of the whole chain. `None` if the chain aligns no base there. A
 /// chain that lies in the window as a whole comes back as it is.
 ///
-/// The blocks have to fill the span of the chain.
+/// Fails if the blocks do not fill the span of the chain.
 ///
 /// # Examples
 ///
@@ -38,19 +39,38 @@ use crate::model::block::Block;
 ///     id: 1,
 ///     blocks: vec![block(10, 8, 0), block(20, 0, 0), block(7, 0, 0)],
 /// };
-/// let part = cut_chain(&chain, 109..125).unwrap();
+/// let part = cut_chain(&chain, 109..125)?.unwrap();
 /// assert_eq!((part.reference_start, part.reference_end), (109, 125));
 /// assert_eq!((part.query_start, part.query_end), (9, 17));
 /// assert_eq!(part.blocks, [block(1, 8, 0), block(7, 0, 0)]);
-/// assert!(cut_chain(&chain, 110..118).is_none());
+/// assert!(cut_chain(&chain, 110..118)?.is_none());
+/// # Ok::<(), chaintools::ChainError>(())
 /// ```
-pub fn cut_chain(chain: &OwnedChain, window: Range<u32>) -> Option<OwnedChain> {
+pub fn cut_chain(chain: &OwnedChain, window: Range<u32>) -> Result<Option<OwnedChain>, ChainError> {
+    let (inner, last) = match chain.blocks.split_last() {
+        Some((last, inner)) => (inner, u64::from(last.size)),
+        None => (&[][..], 0),
+    };
+    let ends_at = |start: u32, end: u32, gap: fn(&Block) -> u32| {
+        let inner = inner.iter();
+        let inner = inner.map(|block| u64::from(block.size) + u64::from(gap(block)));
+        u64::from(start) + inner.sum::<u64>() + last == u64::from(end)
+    };
+    if !ends_at(chain.reference_start, chain.reference_end, |block| {
+        block.gap_reference
+    }) || !ends_at(chain.query_start, chain.query_end, |block| block.gap_query)
+    {
+        return Err(ChainError::Unsupported {
+            msg: format!("the blocks of chain {} do not fill its span", chain.id).into(),
+        });
+    }
     if window.start <= chain.reference_start && chain.reference_end <= window.end {
-        return Some(chain.clone());
+        return Ok(Some(chain.clone()));
     }
     let mut cut = Cut::new(window);
     let (mut r, mut q) = (chain.reference_start, chain.query_start);
-    for block in &chain.blocks {
+    // The last has no gap behind it, whatever it says.
+    for block in inner {
         if r >= cut.window.end {
             break;
         }
@@ -58,7 +78,10 @@ pub fn cut_chain(chain: &OwnedChain, window: Range<u32>) -> Option<OwnedChain> {
         r += block.size + block.gap_reference;
         q += block.size + block.gap_query;
     }
-    cut.done(chain)
+    if let Some(last) = chain.blocks.last() {
+        cut.block(r, q, last.size, false);
+    }
+    Ok(cut.done(chain))
 }
 
 /// Collects the blocks of a chain that are in a window.
@@ -207,7 +230,7 @@ mod tests {
                     .copied()
                     .filter(|&(r, _)| (start..end).contains(&r))
                     .collect();
-                match cut_chain(&chain, start..end) {
+                match cut_chain(&chain, start..end).unwrap() {
                     None => assert!(wanted.is_empty(), "{start}-{end}"),
                     Some(part) => {
                         assert_eq!(pairs(&part), wanted, "{start}-{end}");
@@ -226,9 +249,10 @@ mod tests {
         let blocks = [(3, 2, 0), (0, 0, 4), (5, 9, 0), (0, 0, 0)];
         let chain = chain(&blocks);
         // As a whole it is not touched.
-        assert_eq!(cut_chain(&chain, 0..500).unwrap().blocks, chain.blocks);
+        let whole = cut_chain(&chain, 0..500).unwrap().unwrap();
+        assert_eq!(whole.blocks, chain.blocks);
         let sizes = |window: Range<u32>| -> Vec<(u32, u32, u32)> {
-            let part = cut_chain(&chain, window).unwrap();
+            let part = cut_chain(&chain, window).unwrap().unwrap();
             let blocks = part.blocks.iter();
             blocks
                 .map(|block| (block.size, block.gap_reference, block.gap_query))
@@ -238,5 +262,33 @@ mod tests {
         assert_eq!(sizes(0..105), [(3, 0, 0)]);
         assert_eq!(sizes(0..106), [(3, 2, 0), (0, 0, 4), (1, 0, 0)]);
         assert_eq!(sizes(105..500), [(5, 0, 0)]);
+    }
+
+    #[test]
+    fn blocks_that_do_not_fill_the_span_are_an_error() {
+        let good = chain(&[(3, 2, 0), (5, 0, 4), (4, 0, 0)]);
+        let changed = |change: fn(&mut OwnedChain)| {
+            let mut chain = good.clone();
+            change(&mut chain);
+            chain
+        };
+        for (n, bad) in [
+            changed(|chain| chain.blocks[0].size = u32::MAX),
+            changed(|chain| chain.blocks[1].gap_query = u32::MAX),
+            changed(|chain| chain.blocks[2].size = 5),
+            changed(|chain| chain.query_end += 1),
+            changed(|chain| chain.reference_end = 99),
+            changed(|chain| chain.blocks.clear()),
+        ]
+        .iter()
+        .enumerate()
+        {
+            for window in [0..u32::MAX, 101..105, 0..1] {
+                assert!(cut_chain(bad, window.clone()).is_err(), "{n} {window:?}");
+            }
+        }
+        // A gap behind the last block says nothing.
+        let ends = changed(|chain| chain.blocks[2].gap_query = u32::MAX);
+        assert!(cut_chain(&ends, 101..u32::MAX).unwrap().is_some());
     }
 }

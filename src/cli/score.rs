@@ -143,6 +143,19 @@ where
             ("score scheme", args.score_scheme.as_deref()),
         ],
     )?;
+    if let Some(output) = &args.out_chain {
+        let inputs = [
+            ("chain", args.chain.as_deref()),
+            ("reference", Some(&*args.reference)),
+            ("query", Some(&*args.query)),
+            ("score scheme", args.score_scheme.as_deref()),
+            (
+                "linear gap",
+                args.linear_gap.as_deref().map(std::path::Path::new),
+            ),
+        ];
+        super::validate_distinct_paths("--out-chain", output, &inputs)?;
+    }
 
     log::info!(
         "score: reference={}, query={}, min_score={}, mode={}, scheme={}, gap={}",

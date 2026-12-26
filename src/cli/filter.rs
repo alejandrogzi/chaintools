@@ -409,12 +409,15 @@ where
 
 /// Validates that output path differs from input paths.
 fn validate_output_path(args: &FilterArgs) -> Result<(), CliError> {
-    if let Some(output) = &args.out_chain
-        && args.chains.iter().any(|input| input == output)
-    {
-        return Err(CliError::Message(
-            "--out-chain must not be the same path as an input --chain".to_owned(),
-        ));
+    let Some(output) = &args.out_chain else {
+        return Ok(());
+    };
+    for input in &args.chains {
+        if super::is_same_file(output, input) {
+            return Err(CliError::Message(
+                "--out-chain must not be the same path as an input --chain".to_owned(),
+            ));
+        }
     }
     Ok(())
 }

@@ -76,7 +76,8 @@ where
     let encoding = args.compression.encoding(args.out_chain.as_deref())?;
     super::ensure_inputs_exist(&[], &[("input chain", args.chain.as_deref())])?;
     if let Some(out_chain) = &args.out_chain {
-        super::validate_distinct_paths("--out-chain", out_chain, args.chain.as_deref())?;
+        let input = [("chain", args.chain.as_deref())];
+        super::validate_distinct_paths("--out-chain", out_chain, &input)?;
     }
 
     let input_desc = args

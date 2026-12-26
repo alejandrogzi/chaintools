@@ -100,11 +100,7 @@ pub fn run<W: Write>(args: QueryArgs, stdout: &mut W) -> Result<(), CliError> {
         store.species.len(),
         named.places.len()
     );
-    if let Some(output) = &args.output {
-        for (_, table) in &store.species {
-            super::validate_distinct_paths("--output", output, Some(table.path()))?;
-        }
-    }
+    args.places.check_output(&store, args.output.as_deref())?;
 
     let species: Vec<&str> = store
         .species

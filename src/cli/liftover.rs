@@ -218,12 +218,12 @@ fn validate_output_paths(args: &LiftoverArgs) -> Result<(), CliError> {
         ("--unmapped", args.unmapped.as_deref()),
     ] {
         if let Some(path) = path {
-            super::validate_distinct_paths(label, path, Some(&args.chain))?;
-            super::validate_distinct_paths(label, path, Some(&args.bed))?;
+            let inputs = [("chain", Some(&*args.chain)), ("BED", Some(&*args.bed))];
+            super::validate_distinct_paths(label, path, &inputs)?;
         }
     }
     if let (Some(output), Some(unmapped)) = (&args.output, &args.unmapped)
-        && output == unmapped
+        && super::is_same_file(output, unmapped)
     {
         return Err(CliError::Message(
             "--output and --unmapped must not be the same path".to_owned(),

@@ -126,11 +126,7 @@ pub fn run<W: Write>(args: DepthArgs, stdout: &mut W) -> Result<(), CliError> {
         args.places.store.display(),
         store.species.len()
     );
-    if let Some(output) = &args.output {
-        for (_, table) in &store.species {
-            super::validate_distinct_paths("--output", output, Some(table.path()))?;
-        }
-    }
+    args.places.check_output(&store, args.output.as_deref())?;
 
     // Whole windows, so that none is in two units.
     let most = match args.window {

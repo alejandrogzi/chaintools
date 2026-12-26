@@ -121,6 +121,14 @@ where
         &[("reference", &args.reference), ("query", &args.query)],
         &[("input chain", args.chain.as_deref())],
     )?;
+    if let Some(output) = &args.out_chain {
+        let inputs = [
+            ("chain", args.chain.as_deref()),
+            ("reference", Some(&*args.reference)),
+            ("query", Some(&*args.query)),
+        ];
+        super::validate_distinct_paths("--out-chain", output, &inputs)?;
+    }
 
     log::info!(
         "anti-repeat: reference={}, query={}, min_score={}, no_check_score={}",

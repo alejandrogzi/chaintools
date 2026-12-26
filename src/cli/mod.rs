@@ -411,17 +411,16 @@ fn span_error(offset: usize, message: impl Into<String>) -> ChainError {
     }
 }
 
-/// Rejects an output path that resolves to the same file as the input chain.
+/// Rejects an output that is the file of an input.
 ///
 /// Writing the output would truncate the input before it is read, so this is a
-/// pre-flight check rather than a recoverable error. Nothing to do when the
-/// input is standard input.
+/// pre-flight check rather than a recoverable error.
 ///
 /// # Arguments
 ///
 /// * `label` - Name of the output flag, used in the error message
 /// * `output` - The requested output path
-/// * `input` - The input chain path, or `None` for standard input
+/// * `inputs` - What each input is and its path, or `None` if it is not a file
 ///
 /// # Output
 ///
@@ -429,18 +428,38 @@ fn span_error(offset: usize, message: impl Into<String>) -> ChainError {
 pub(crate) fn validate_distinct_paths(
     label: &str,
     output: &Path,
-    input: Option<&Path>,
+    inputs: &[(&str, Option<&Path>)],
 ) -> Result<(), CliError> {
-    let Some(input) = input else {
-        return Ok(());
-    };
-    if resolve_path(output)? == resolve_path(input)? {
-        return Err(CliError::Message(format!(
-            "{label} must not be the same path as input chain {}",
-            input.display()
-        )));
+    for (what, input) in inputs {
+        let Some(input) = input else { continue };
+        if is_same_file(output, input) {
+            return Err(CliError::Message(format!(
+                "{label} must not be the same path as input {what} {}",
+                input.display()
+            )));
+        }
     }
     Ok(())
+}
+
+/// Whether two paths lead to one file, also through links or as two names of it.
+/// The first need not be there yet. Pipes and devices are no files.
+pub(crate) fn is_same_file(output: &Path, other: &Path) -> bool {
+    if let Ok(output) = std::fs::metadata(output) {
+        if !output.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        if let Ok(other) = std::fs::metadata(other) {
+            use std::os::unix::fs::MetadataExt;
+            return (output.dev(), output.ino()) == (other.dev(), other.ino());
+        }
+    }
+    match (resolve_path(output), resolve_path(other)) {
+        (Ok(output), Ok(other)) => output == other,
+        // One is in a folder that is not there; the command will say so.
+        _ => output == other,
+    }
 }
 
 /// Resolves a path for comparison, tolerating a not-yet-created output file.

@@ -86,7 +86,7 @@ These options change it:
 | `--max-gap <BASES>` | Also end a block at a longer gap |
 | `--score-blocks` | Each block has the score of its own bases, not that of its chain: HOXD70, 400 to open a gap and 30 for each base in it. A pair with `N` counts 0 |
 | `--sort-reference` | Sort the blocks as `axtSort` does. The chains of a file are all in memory for this, those of a table are not |
-| `--kent-compat` | All of these, with a gap of 100, in the layout of `axtToMaf` |
+| `--kent-compat` | `--max-gap 100`, `--score-blocks` and `--sort-reference`, in the layout of `axtToMaf`. Another `--max-gap` counts |
 | `--region`, `--bed` | Only these places of the reference. Chains are cut at their ends |
 
 With `--kent-compat` the output is that of `netToAxt | axtSort | axtToMaf`, byte for byte, if the chains are those that `netools subset --split-on-insert` (or `netChainSubset -splitOnInsert`) cut to a net. This is the input of `multiz` and `roast`:
@@ -178,13 +178,13 @@ chaintools convert --to maf --kent-compat --layer net --species mm39 -c store \
   -r hg38.2bit -q mm39.2bit --reference-prefix hg38. --query-prefix mm39. -o hg38.mm39.sing.maf
 ```
 
-Each layer is written to a file beside it, which then takes its place. So two programs can write different species or layers at the same time, and one that reads sees the old table or the new one.
+Each layer is written to a file beside it, which then takes its place. So two programs can write different species or layers at the same time, and one that reads sees the old table or the new one. Only `sql` opens a table twice: if it is replaced in between, the question can end with an error and has to be asked again.
 
 `--net-info` is a text with tabs. After the names of the columns come the lines of the net that start with `#`, and then each line has the number of the chain in the input from 0, its id, `net_level`, `syn_class` as a word or `.`, `is_rbest` as `1`, `0` or `.`, and `fill_score`.
 
 ## Errors
 
-Conversion fails clearly, rather than emitting partial or wrong records, on a missing reference or query sequence, chain coordinates outside a sequence, blocks that do not sum to the header span, an output path equal to the input chain, a table of another version or that is damaged, and — for BAM — an unavailable `bam` feature or a chromosome length that contradicts the reference.
+Conversion ends with an error on a missing reference or query sequence, chain coordinates outside a sequence, blocks that do not sum to the header span, an output that is one of the inputs, a table of another version or that is damaged, and — for BAM — an unavailable `bam` feature or a chromosome length that contradicts the reference. What was written before the error stays in the output, so look at the exit code. A table is only there when it is whole.
 
 ## Non-goals
 

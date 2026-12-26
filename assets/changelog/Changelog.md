@@ -43,7 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and whether they are reciprocal best. `convert --to table --layer net` writes it
   from what `netools subset` writes, and `--layer net` asks it in `query`, `depth`,
   `sql` and `convert`.
-- **`--region` and `--bed` for `sql`**, and the view `places`.
+- **`--region` and `--bed` for `sql`**, and the table `places`.
 - **BGZF and zstd output, chosen by the name** — every command that writes text
   compresses an output called `.gz` or `.bgz` as BGZF and one called `.zst` as
   zstd. `--compress none|gzip|zstd` overrides the name and compresses standard
@@ -107,6 +107,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - `--threads` had no effect; it now sets the number of threads.
+- **An output that is one of the inputs is an error for every command.** Up to
+  0.0.14 `convert` emptied a genome that was named as output too, `antirepeat` and
+  `score` a chain file, and the commands that compared the paths did not know hard
+  links; some of them left an empty file without an error. Only `sort` may write to
+  its own input, which it has read by then.
 - `filter` keeps comment lines (`#`, `##`) in their places, as `sort`, `swap` and
   `antirepeat` do; it dropped them.
 - `filter` writes the reference strand of the input; it wrote `+` for every chain.

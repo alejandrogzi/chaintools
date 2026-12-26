@@ -378,6 +378,8 @@ fn long_chains(dir: &Dir) -> Vec<OwnedChain> {
         )
         .unwrap();
     }
+    // It ends at the end of a tile with a block of 0 bases, which is in the next.
+    text += "chain 5 chr1 600000 + 262000 262144 x 700000 + 0 144 60\n144 0 0\n0\n\n";
     let text = text.replace("\n\n\n", "\n\n");
     fs::write(dir.0.join("in.chain"), &text).unwrap();
     chains(text.as_bytes())
@@ -479,13 +481,14 @@ fn places_cut_chains_over_tiles_the_same_in_files_and_tables() {
             }
         }
         assert!(found == wanted, "{region}");
-        // From the library, block for block: one that lies in two tiles is one again.
+        // From the library, block for block: one that lies in two tiles is one again,
+        // and one without bases at the end of the place is not lost.
         let parts = reader.chains(at).unwrap();
         let there = parts.iter();
         let there = there.flat_map(|part| pairs(part).map(|(r, q)| (part.id, r, q)));
         assert!(there.eq(wanted), "{region}");
         let some = all.iter().filter(|chain| chain.reference_name == at.name);
-        let cut = some.filter_map(|chain| cut_chain(chain, at.start..at.end));
+        let cut = some.filter_map(|chain| cut_chain(chain, at.start..at.end).unwrap());
         let cut: Vec<OwnedChain> = cut.collect();
         assert_eq!(format!("{parts:?}"), format!("{cut:?}"), "{region}");
     }
@@ -629,6 +632,16 @@ fn paf_lines_tell_what_the_maf_blocks_show() {
     };
     let maf = run("maf --score-blocks --max-gap 30");
     assert!(maf.starts_with("##maf version=1 scoring=blastz\n"));
+    // The other gap counts with `--kent-compat` too: more blocks, and only the ids and
+    // the line of the version are not there.
+    let kent = run("maf --kent-compat --max-gap 30");
+    let rest = |maf: &str| -> Vec<String> {
+        let lines = maf.lines().filter(|line| line.starts_with("s "));
+        let words = lines.map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "));
+        words.collect()
+    };
+    let sorted = run("maf --score-blocks --max-gap 30 --sort-reference");
+    assert!(rest(&kent) == rest(&sorted) && rest(&kent) != rest(&run("maf --kent-compat")));
     let paf = run("paf --max-gap 30");
     let blocks: Vec<&str> = maf.split("a score=").skip(1).collect();
     assert!(blocks.len() > 100 && blocks.len() == paf.lines().count());
@@ -719,6 +732,7 @@ fn a_changed_byte_is_an_error_or_changes_nothing() {
         writer.net_comments(vec!["# of the net".to_owned()]);
         let mut part = Part::default();
         part.comment(b"# chaintools.footer00000000");
+        let mut infos = Vec::new();
         for n in 0..12_u32 {
             let (r_start, q_start) = (n * 9 * (1 << 17) + n, 40 * n);
             let gap = if n == 11 { 17_000_000 } else { 150_000 };
@@ -736,12 +750,13 @@ fn a_changed_byte_is_an_error_or_changes_nothing() {
             let blocks = [block(20, gap, 0), block(10, 0, 6), block(5, 0, 0)];
             part.chain(&header, &blocks).unwrap();
             if layer == Layer::Net {
-                part.net(NetInfo {
-                    net_level: 1 + n as u16 % 3,
+                infos.push(NetInfo {
+                    net_level: [1, 2, 3, 4, u16::MAX][n as usize % 5],
                     syn_class: chaintools::table::SynClass::from_number(n as u8 % 5).unwrap(),
                     is_rbest: [None, Some(true), Some(false)][n as usize % 3],
                     fill_score: 7 * i64::from(n),
                 });
+                part.net(infos[n as usize]);
             }
         }
         writer.add(part);
@@ -750,6 +765,9 @@ fn a_changed_byte_is_an_error_or_changes_nothing() {
         let good = fs::read(&path).unwrap();
         let wanted = all_of(&path).unwrap();
         assert!(wanted.contains("chaintools.footer00000000"));
+        let found = Table::open(&path).unwrap().chains().unwrap();
+        let found: Vec<NetInfo> = (0..found.len()).filter_map(|n| found.net(n)).collect();
+        assert_eq!(found, infos);
         assert_eq!(Table::open(&path).unwrap().groups().len(), 2);
         assert!(good.len() < 20_000, "{} bytes", good.len());
 
@@ -786,15 +804,26 @@ fn a_changed_byte_is_an_error_or_changes_nothing() {
         }
         // DuckDB knows no checksums, so `sql` has to look at them before it asks.
         #[cfg(feature = "sql")]
-        if layer == Layer::Net {
+        {
+            let ask = format!("sql --layer {layer} -s");
             fs::write(dir.0.join("question.sql"), "SELECT count(*) FROM chains").unwrap();
-            dir.done("sql --layer net -s good.parquet", Some("question.sql"));
+            let question = Some("question.sql");
+            let answer = dir.done(&format!("{ask} good.parquet"), question);
+            let mut not_seen = 0;
             for at in (4..good.len()).step_by(good.len() / 20) {
                 other[at] ^= 1;
                 fs::write(&bad, &other).unwrap();
                 other[at] = good[at];
-                dir.error("sql --layer net -s bad.parquet", Some("question.sql"));
+                let output = dir.run(&format!("{ask} bad.parquet"), question);
+                assert!(
+                    !output.status.success() && output.stdout.is_empty(),
+                    "{layer} {at}"
+                );
+                // Without the check the same damage gives an answer.
+                let args = format!("{ask} bad.parquet --no-verify");
+                not_seen += usize::from(dir.run(&args, question).stdout == answer);
             }
+            assert!(not_seen > 5, "{layer}: {not_seen}");
         }
     }
 }
@@ -914,6 +943,20 @@ fn wrong_input_is_an_error() {
         "two.tsv",
         "#chain\tid\tnet_level\tsyn_class\tis_rbest\tfill_score\n0\t1\t1\ttop\t1\t9\n1\t1\t1\ttop\t1\t9\n",
     );
+    let some = fs::read_to_string(dir.0.join("in.chain")).unwrap();
+    let some: Vec<&str> = some
+        .lines()
+        .find(|line| line.starts_with("chain "))
+        .unwrap()
+        .split(' ')
+        .collect();
+    let with = |strand: &str, r_size: u32| {
+        let ends = format!("{r_size} {strand} 0 5 {} {} + 0 5 1", some[7], some[8]);
+        format!("chain 9 {} {ends}\n5\n\n", some[2])
+    };
+    let r_size: u32 = some[3].parse().unwrap();
+    write("minus.chain", &with("-", r_size));
+    write("shorter.chain", &with("+", r_size - 1));
     let table = "convert --to table --layer net --species b -o store";
     for (args, wanted) in [
         (format!("{table} -c net.chain"), "--net-info"),
@@ -973,6 +1016,16 @@ fn wrong_input_is_an_error() {
             format!("convert --to maf {GENOMES} --region none -c store"),
             "none",
         ),
+        // PAF has no reverse strand of the reference.
+        (
+            format!("convert --to paf {GENOMES} -c minus.chain"),
+            "reverse strand",
+        ),
+        // The genome is longer than the chain says.
+        (
+            format!("convert --to maf {GENOMES} -c shorter.chain"),
+            "but the genome has",
+        ),
         // The genomes the other way round: neither names nor sizes fit.
         (
             "convert --to paf -r q.2bit -q r.2bit -c net.chain".to_owned(),
@@ -985,6 +1038,20 @@ fn wrong_input_is_an_error() {
     assert!(!dir.0.join("store/sp=b/net_chains.parquet").exists());
     assert_eq!(fs::read_dir(dir.0.join("store/sp=b")).unwrap().count(), 0);
 
+    // The library looks at the layer of the file, not at its name.
+    let store = dir.0.join("store");
+    fs::create_dir_all(store.join("sp=d")).unwrap();
+    for (from, to) in [("chains", "net_chains"), ("net_chains", "chains")] {
+        let from = store.join(format!("sp=a/{from}.parquet"));
+        fs::copy(from, store.join(format!("sp=d/{to}.parquet"))).unwrap();
+    }
+    assert!(NetLayerReader::of_species(&store, "d").is_err());
+    for layer in [Layer::Chains, Layer::Net] {
+        assert!(TableReader::of_species(&store, "a", layer).is_ok());
+        assert!(TableReader::of_species(&store, "d", layer).is_err());
+    }
+    fs::remove_dir_all(store.join("sp=d")).unwrap();
+
     // A layer that only some species have is told.
     dir.done("convert --to table --species c -c in.chain -o store", None);
     let said = dir.run("depth -s store --layer net", None);
@@ -992,4 +1059,81 @@ fn wrong_input_is_an_error() {
     assert!(String::from_utf8_lossy(&said.stderr).contains("left out: c"));
     let store = Store::open_layer(&dir.0.join("store"), Layer::Net, None).unwrap();
     assert_eq!(store.species.len(), 1);
+}
+
+/// Every command that writes a file, with an output that is one of its inputs.
+#[test]
+fn an_output_is_never_an_input() {
+    let dir = data("same-file");
+    let write = |name: &str, text: &str| fs::write(dir.0.join(name), text).unwrap();
+    write("p.bed", "chr1\t0\t900\n");
+    write("list.txt", "in.chain\nnet.chain\n");
+    dir.done("convert --to table -c in.chain -o t.parquet", None);
+    fs::hard_link(dir.0.join("in.chain"), dir.0.join("hard.chain")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("in.chain", dir.0.join("link.chain")).unwrap();
+    let files = || -> BTreeMap<_, _> {
+        let paths = fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().path());
+        let more = fs::read_dir(dir.0.join("store/sp=a")).unwrap();
+        let paths = paths.chain(more.map(|entry| entry.unwrap().path()));
+        paths
+            .map(|path| (path.clone(), fs::read(path).unwrap_or_default()))
+            .collect()
+    };
+    let before = files();
+    let mut refused = vec![
+        "swap -c in.chain -o ./in.chain",
+        "swap -c in.chain -o hard.chain",
+        "filter -c net.chain in.chain -o in.chain",
+        "filter -c in.chain -o hard.chain",
+        "merge -c net.chain in.chain -o hard.chain",
+        "merge -f list.txt -o list.txt",
+        "bed --side query -c in.chain -o hard.chain",
+        "bed --side query -f list.txt -o list.txt",
+        "liftover --type 3 -c in.chain -b p.bed -o p.bed",
+        "liftover --type 3 -c in.chain -b p.bed -o a -u hard.chain",
+        "sort -c in.chain -o a --out-index hard.chain",
+        "convert --to maf -r r.2bit -q q.2bit -c in.chain -o hard.chain",
+        "convert --to maf -r r.2bit -q q.2bit -c in.chain -o r.2bit",
+        "convert --to paf -r r.2bit -q q.2bit -c in.chain -o q.2bit",
+        "convert --to vcf -r r.2bit -q q.2bit -c in.chain -o r.2bit",
+        "convert --to bam -r r.2bit -q q.2bit -c in.chain -o r.2bit",
+        "convert --to maf -r r.2bit -q q.2bit -c in.chain --bed p.bed -o p.bed",
+        "convert --to maf -r r.2bit -q q.2bit -c store --layer net -o store/sp=a/net_chains.parquet",
+        "convert --to chain -c t.parquet -o t.parquet",
+        "query -s t.parquet -b p.bed -o p.bed",
+        "query -s store -r chr1 -o store/sp=a/chains.parquet",
+        "depth -s t.parquet -b p.bed -o p.bed",
+        "antirepeat -r r.2bit -q q.2bit -c in.chain -o hard.chain",
+        "antirepeat -r r.2bit -q q.2bit -c in.chain -o r.2bit",
+        "score -r r.2bit -q q.2bit -c in.chain -o in.chain",
+        "score -r r.2bit -q q.2bit -c in.chain -o q.2bit",
+    ];
+    if cfg!(unix) {
+        refused.push("filter -c in.chain -o link.chain");
+        refused.push("swap -c link.chain -o hard.chain");
+    }
+    if cfg!(feature = "sql") {
+        refused.push("sql -s t.parquet -b p.bed -o p.bed SELECT(1)");
+        refused.push("sql -s t.parquet -o t.parquet SELECT(1)");
+    }
+    for args in refused {
+        let said = dir.error(args, None);
+        assert!(
+            said.contains(" must not be the same path as "),
+            "{args}: {said}"
+        );
+        assert!(files() == before, "{args} changed a file");
+    }
+
+    // `sort` has read all before it writes, and a device is no file.
+    let sorted = dir.done("sort -S query -c in.chain", None);
+    dir.done("sort -S query -c in.chain -o in.chain", None);
+    assert!(sorted.len() > 1000 && fs::read(dir.0.join("in.chain")).unwrap() == sorted);
+    if cfg!(unix) {
+        dir.done("swap -c in.chain -o /dev/null", None);
+        assert!(dir.done("filter -c in.chain -o /dev/stdout", None) == sorted);
+    }
 }

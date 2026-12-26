@@ -345,12 +345,16 @@ fn validate_common_args(args: &SortArgs) -> Result<Encoding, CliError> {
         )));
     }
     if let Some(index_path) = &args.out_index {
-        if args.out_chain.as_ref() == Some(index_path) {
+        let is_index = |path: &Option<PathBuf>| {
+            path.as_ref()
+                .is_some_and(|path| super::is_same_file(index_path, path))
+        };
+        if is_index(&args.out_chain) {
             return Err(CliError::Message(
                 "--out-index must not be the same path as --out-chain".to_owned(),
             ));
         }
-        if args.chain.as_ref() == Some(index_path) {
+        if is_index(&args.chain) {
             return Err(CliError::Message(
                 "--out-index must not be the same path as --chain".to_owned(),
             ));

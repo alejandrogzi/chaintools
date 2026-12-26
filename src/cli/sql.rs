@@ -14,7 +14,6 @@ use duckdb::vtab::arrow::WritableVector;
 use duckdb::{Config, Connection};
 
 use super::CliError;
-use super::align::LayerName;
 use super::output::{CompressArgs, threads};
 use super::table::{Named, PlaceArgs};
 
@@ -42,6 +41,12 @@ pub struct SqlArgs {
         help = "Memory that DuckDB may use, like 8GB. By default most of what the computer has."
     )]
     memory: Option<String>,
+
+    #[arg(
+        long = "no-verify",
+        help = "Do not read the tables as a whole first to compare their checksums. A damaged table can then give a wrong answer."
+    )]
+    no_verify: bool,
 
     #[arg(
         short = 'o',
@@ -73,16 +78,12 @@ pub fn run<R: BufRead, W: Write>(
     // This also sees that they are tables and against the same reference.
     let store = args.places.open()?;
     let named = args.places.places(&store)?;
-    if args.places.layer == LayerName::Net {
-        // DuckDB does not know the checksums. Reading all of a net layer takes a
-        // moment; for all chains it can be many gigabytes.
+    args.places.check_output(&store, args.output.as_deref())?;
+    if !args.no_verify {
+        // DuckDB does not know the checksums, and a changed byte can give it another
+        // answer without an error.
         let mut tables = store.species.iter();
         tables.try_for_each(|(_, table)| table.verify())?;
-    }
-    if let Some(output) = &args.output {
-        for (_, table) in &store.species {
-            super::validate_distinct_paths("--output", output, Some(table.path()))?;
-        }
     }
     let question = match args.question {
         Some(question) => question,
