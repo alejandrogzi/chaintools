@@ -2,18 +2,16 @@
 // Distributed under the terms of the Apache License, Version 2.0.
 
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
-use chaintools::{StreamingReader, io::storage::is_gz_path};
+use chaintools::io::storage::open_text;
 use clap::{Args, ValueEnum};
-#[cfg(feature = "gzip")]
-use flate2::{Compression, read::MultiGzDecoder, write::GzEncoder};
 
 use super::CliError;
+use super::output::{CompressArgs, Encoding, threads};
 use super::sort_core::{
-    OUTPUT_BUFFER_CAPACITY, SortAccumulator, SortCriterion, emit_sorted_chains,
-    write_metadata_lines,
+    SortAccumulator, SortCriterion, SortedInput, emit_sorted_chains, write_metadata_lines,
 };
 
 const BYTES_PER_GB: f64 = 1_000_000_000.0;
@@ -79,12 +77,8 @@ pub struct MergeArgs {
     )]
     rename: bool,
 
-    #[arg(
-        short = 'G',
-        long = "gzip",
-        help = "Compress merged output with gzip. Requires the `gzip` feature."
-    )]
-    gzip: bool,
+    #[command(flatten)]
+    compression: CompressArgs,
 
     #[arg(
         short = 'M',
@@ -174,7 +168,7 @@ impl MergeSortBy {
 /// ```
 pub fn run<R, W, E>(
     args: MergeArgs,
-    _stdin: &mut R,
+    stdin: &mut R,
     _stdout: &mut W,
     _stderr: &mut E,
 ) -> Result<(), CliError>
@@ -183,9 +177,12 @@ where
     W: Write,
     E: Write,
 {
-    validate_output_args(&args)?;
+    let encoding = args.compression.encoding(Some(&args.out_chain))?;
     let inputs = collect_input_paths(&args)?;
-    validate_input_paths(&args.out_chain, &inputs)?;
+    let paths = inputs.iter().map(|path| ("chain", Some(&**path)));
+    let list = ("list", args.file.as_deref());
+    let paths: Vec<_> = paths.chain([list]).collect();
+    super::validate_distinct_paths("--out-chain", &args.out_chain, &paths)?;
 
     log::info!(
         "merge: {} input file(s) -> {}",
@@ -213,17 +210,20 @@ where
         let mut accumulator =
             SortAccumulator::new(sort_by.criterion(), max_in_memory_bytes, &temp_dir, true);
 
-        for path in &inputs {
-            log::debug!("reading {}", path.display());
-            let mut reader = StreamingReader::from_path(path)?;
-            accumulator.push_stream(&mut reader)?;
-        }
+        accumulator.collect(&inputs, stdin)?;
 
         // Capture counts before `finish` consumes the accumulator.
         let chains = accumulator.chains_pushed();
         let runs_spilled = accumulator.runs_spilled();
         let (metadata, sorted) = accumulator.finish()?;
-        emit_sorted_output(&args, &metadata, sorted, sort_by.criterion(), args.rename)?;
+        emit_sorted_output(
+            &args,
+            encoding,
+            &metadata,
+            sorted,
+            sort_by.criterion(),
+            args.rename,
+        )?;
         super::log_summary(
             "merge",
             &[
@@ -234,29 +234,10 @@ where
         );
     } else {
         log::info!("concatenating {} input(s) (unsorted)", inputs.len());
-        emit_unsorted_output(&args, &inputs)?;
+        emit_unsorted_output(&args, encoding, &inputs)?;
         super::log_summary("merge", &[("files", inputs.len() as u64)]);
     }
 
-    Ok(())
-}
-
-/// Validates output arguments for merge command.
-#[cfg(feature = "gzip")]
-fn validate_output_args(_args: &MergeArgs) -> Result<(), CliError> {
-    Ok(())
-}
-
-#[cfg(not(feature = "gzip"))]
-/// Validates output arguments for merge command.
-///
-/// Returns an error if gzip is requested but the gzip feature is not enabled.
-fn validate_output_args(args: &MergeArgs) -> Result<(), CliError> {
-    if args.gzip {
-        return Err(CliError::Message(
-            "--gzip requires chaintools to be built with the `gzip` feature".to_owned(),
-        ));
-    }
     Ok(())
 }
 
@@ -308,70 +289,6 @@ fn collect_input_paths(args: &MergeArgs) -> Result<Vec<PathBuf>, CliError> {
     Ok(paths)
 }
 
-/// Validates that output path differs from all input paths.
-///
-/// Ensures the output chain file is not the same as any input file.
-///
-/// # Arguments
-///
-/// * `out_chain` - Output chain path
-/// * `inputs` - Input chain paths
-///
-/// # Output
-///
-/// Returns `Ok(())` if valid or `Err(CliError)` if output matches an input
-fn validate_input_paths(out_chain: &Path, inputs: &[PathBuf]) -> Result<(), CliError> {
-    let output = normalize_output_path(out_chain)?;
-
-    for input in inputs {
-        let normalized_input = normalize_existing_path(input)?;
-        if normalized_input == output {
-            return Err(CliError::Message(format!(
-                "--out-chain must not be the same path as input chain {}",
-                input.display()
-            )));
-        }
-    }
-
-    Ok(())
-}
-
-/// Normalizes an existing input path to its canonical form.
-///
-/// # Arguments
-///
-/// * `path` - Input path to normalize
-///
-/// # Output
-///
-/// Returns `Ok(PathBuf)` with the canonical path or `Err(CliError)` on failure
-fn normalize_existing_path(path: &Path) -> Result<PathBuf, CliError> {
-    std::fs::canonicalize(path).map_err(CliError::from)
-}
-
-/// Normalizes an output path (which may not exist yet).
-///
-/// If the path exists, canonicalizes it. Otherwise, resolves relative to current directory.
-///
-/// # Arguments
-///
-/// * `path` - Output path to normalize
-///
-/// # Output
-///
-/// Returns `Ok(PathBuf)` with the normalized path or `Err(CliError)` on failure
-fn normalize_output_path(path: &Path) -> Result<PathBuf, CliError> {
-    if path.exists() {
-        return normalize_existing_path(path);
-    }
-
-    if path.is_absolute() {
-        return Ok(path.to_path_buf());
-    }
-
-    Ok(std::env::current_dir()?.join(path))
-}
-
 /// Returns the directory containing the output chain file.
 ///
 /// # Arguments
@@ -406,27 +323,16 @@ fn output_directory(out_chain: &Path) -> PathBuf {
 /// Returns `Ok(())` on success or `Err(CliError)` on failure
 fn emit_sorted_output(
     args: &MergeArgs,
+    encoding: Encoding,
     metadata: &[Vec<u8>],
-    sorted: super::sort_core::SortedInput,
+    sorted: SortedInput,
     sort_by: SortCriterion,
     rename: bool,
 ) -> Result<(), CliError> {
-    #[cfg(feature = "gzip")]
-    if args.gzip {
-        let writer = open_output_writer(&args.out_chain)?;
-        let mut encoder = GzEncoder::new(writer, Compression::fast());
-        write_metadata_lines(&mut encoder, metadata)?;
-        emit_sorted_chains(&mut encoder, sorted, sort_by, rename)?;
-        encoder.try_finish()?;
-        encoder.get_mut().flush()?;
-        return Ok(());
-    }
-
-    let mut writer = open_output_writer(&args.out_chain)?;
-    write_metadata_lines(&mut writer, metadata)?;
-    emit_sorted_chains(&mut writer, sorted, sort_by, rename)?;
-    writer.flush()?;
-    Ok(())
+    encoding.write(File::create(&args.out_chain)?, |mut out| {
+        write_metadata_lines(&mut out, metadata)?;
+        emit_sorted_chains(&mut out, sorted, sort_by, rename)
+    })
 }
 
 /// Emits unsorted output by appending all input files.
@@ -441,35 +347,14 @@ fn emit_sorted_output(
 /// # Output
 ///
 /// Returns `Ok(())` on success or `Err(CliError)` on failure
-fn emit_unsorted_output(args: &MergeArgs, inputs: &[PathBuf]) -> Result<(), CliError> {
-    #[cfg(feature = "gzip")]
-    if args.gzip {
-        let writer = open_output_writer(&args.out_chain)?;
-        let mut encoder = GzEncoder::new(writer, Compression::fast());
-        append_unsorted_inputs(inputs, &mut encoder)?;
-        encoder.try_finish()?;
-        encoder.get_mut().flush()?;
-        return Ok(());
-    }
-
-    let mut writer = open_output_writer(&args.out_chain)?;
-    append_unsorted_inputs(inputs, &mut writer)?;
-    writer.flush()?;
-    Ok(())
-}
-
-/// Opens a buffered writer for the output chain file.
-///
-/// # Arguments
-///
-/// * `path` - Output file path
-///
-/// # Output
-///
-/// Returns `Ok(BufWriter<File>)` or `Err(CliError)` on failure
-fn open_output_writer(path: &Path) -> Result<BufWriter<File>, CliError> {
-    let file = File::create(path)?;
-    Ok(BufWriter::with_capacity(OUTPUT_BUFFER_CAPACITY, file))
+fn emit_unsorted_output(
+    args: &MergeArgs,
+    encoding: Encoding,
+    inputs: &[PathBuf],
+) -> Result<(), CliError> {
+    encoding.write(File::create(&args.out_chain)?, |mut out| {
+        append_unsorted_inputs(inputs, &mut out)
+    })
 }
 
 /// Appends all unsorted input files to the writer.
@@ -510,25 +395,8 @@ fn append_unsorted_input<W: Write>(
     writer: &mut W,
     boundary: &mut BoundaryState,
 ) -> Result<(), CliError> {
-    #[cfg(feature = "gzip")]
-    if is_gz_path(path) {
-        let file = File::open(path)?;
-        let reader = BufReader::with_capacity(COPY_BUFFER_CAPACITY, file);
-        let decoder = MultiGzDecoder::new(reader);
-        let reader = BufReader::with_capacity(COPY_BUFFER_CAPACITY, decoder);
-        return copy_reader(reader, writer, boundary);
-    }
-
-    #[cfg(not(feature = "gzip"))]
-    if is_gz_path(path) {
-        return Err(CliError::Chain(
-            chaintools::io::storage::gzip_feature_error(),
-        ));
-    }
-
-    let file = File::open(path)?;
-    let reader = BufReader::with_capacity(COPY_BUFFER_CAPACITY, file);
-    copy_reader(reader, writer, boundary)
+    let (_, text) = open_text(path, threads())?;
+    copy_reader(text, writer, boundary)
 }
 
 /// Copies data from a reader to a writer, tracking boundaries.
@@ -646,6 +514,8 @@ impl BoundaryState {
 mod tests {
     use super::*;
     use clap::Parser;
+    #[cfg(feature = "gzip")]
+    use flate2::{Compression, read::MultiGzDecoder, write::GzEncoder};
     use std::ffi::OsString;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
     #[cfg(feature = "gzip")]

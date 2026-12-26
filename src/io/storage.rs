@@ -1,10 +1,14 @@
 // Copyright (c) 2026 Alejandro Gonzales-Irribarren <alejandrxgzi@gmail.com>
 // Distributed under the terms of the Apache License, Version 2.0.
 
+use std::fs::File;
+use std::io::Read;
 use std::ops::Range;
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::ChainError;
+use crate::io::pack::{self, Format};
 
 #[cfg(feature = "mmap")]
 use memmap2::Mmap;
@@ -111,6 +115,91 @@ impl SharedBytes {
     pub fn from_owned(data: Vec<u8>) -> Self {
         SharedBytes::Owned(Arc::new(data))
     }
+
+    /// Loads the text of a file: mapped if it is plain (with the `mmap`
+    /// feature), unpacked into memory on `threads` threads if it is compressed.
+    ///
+    /// The format, which is returned as well, follows from the first bytes of
+    /// the file, not from its name.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use chaintools::io::storage::{SharedBytes, default_threads};
+    ///
+    /// let (format, bytes) = SharedBytes::from_path("in.chain.zst", default_threads())?;
+    /// println!("{format:?}, {} bytes of text", bytes.as_slice().len());
+    /// # Ok::<(), chaintools::ChainError>(())
+    /// ```
+    pub fn from_path<P: AsRef<Path>>(
+        path: P,
+        threads: usize,
+    ) -> Result<(Format, Self), ChainError> {
+        let file = open_file(path.as_ref())?;
+        #[cfg(feature = "mmap")]
+        let same = file.metadata()?.is_file().then(|| file.try_clone());
+        let (format, mut text) = unpack(file, threads)?;
+        #[cfg(feature = "mmap")]
+        if let (Format::Plain, Some(file)) = (format, same) {
+            let mmap = unsafe { memmap2::MmapOptions::new().map(&file?)? };
+            return Ok((format, SharedBytes::from_mmap(mmap)));
+        }
+        let mut data = Vec::new();
+        text.read_to_end(&mut data)?;
+        Ok((format, SharedBytes::from_owned(data)))
+    }
+}
+
+/// Text that is read from somewhere, whatever it was compressed with.
+pub type Text = Box<dyn Read + Send>;
+
+/// Opens a file for reading its text, plain or compressed.
+///
+/// The format, which is returned as well, follows from the first bytes of the
+/// file, not from its name. Compressed data is unpacked on up to `threads`
+/// threads; see [`pack::reader`]. A damaged or cut-off file is an error at the
+/// place where the damage is.
+///
+/// # Examples
+///
+/// ```no_run
+/// use chaintools::io::storage::{default_threads, open_text};
+/// use std::io::Read;
+///
+/// let (_, mut text) = open_text("in.chain.gz", default_threads())?;
+/// let mut chains = String::new();
+/// text.read_to_string(&mut chains)?;
+/// # Ok::<(), chaintools::ChainError>(())
+/// ```
+pub fn open_text<P: AsRef<Path>>(path: P, threads: usize) -> Result<(Format, Text), ChainError> {
+    unpack(open_file(path.as_ref())?, threads)
+}
+
+/// Opens a file. One without any bytes is an error if its name says that it is
+/// compressed: only a program that failed leaves such a file.
+fn open_file(path: &Path) -> Result<File, ChainError> {
+    let file = File::open(path)?;
+    let there = file.metadata()?;
+    if there.is_file() && there.len() == 0 && Format::of_name(path) != Format::Plain {
+        return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+    }
+    Ok(file)
+}
+
+/// [`pack::reader`] with this crate's error for what the build cannot read.
+fn unpack(from: impl Read + Send + 'static, threads: usize) -> Result<(Format, Text), ChainError> {
+    pack::reader(from, threads).map_err(|err| match err.kind() {
+        std::io::ErrorKind::Unsupported => ChainError::Unsupported {
+            msg: err.to_string().into(),
+        },
+        _ => err.into(),
+    })
+}
+
+/// The threads for compressed data if the caller has no number of its own: the
+/// machine's, at most 8.
+pub fn default_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
 }
 
 /// A lightweight, clonable view into a subsection of a `SharedBytes` buffer.
@@ -209,8 +298,8 @@ impl ByteSlice {
 
 /// Checks if a file path has a `.gz` extension.
 ///
-/// This is a small helper to detect gzip-compressed files without requiring
-/// a hard dependency on a compression library.
+/// This is a small helper to tell files by their name alone. Readers of this
+/// crate do not use it: they look at the first bytes of a file.
 ///
 /// # Examples
 ///

@@ -2,25 +2,17 @@
 // Distributed under the terms of the Apache License, Version 2.0.
 
 use std::collections::HashSet;
-use std::fs::File;
-use std::io::{BufRead, BufWriter, Write};
+use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
-use chaintools::io::writer::write_chain_dense;
+use chaintools::StreamItem;
+use chaintools::io::writer::LineWriter;
 use chaintools::seq::antirepeat::{AntiRepeatConfig, AntiRepeatEngine};
-use chaintools::{OwnedChain, StreamItem, StreamingReader};
 use clap::Args;
-#[cfg(feature = "gzip")]
-use flate2::{Compression, write::GzEncoder};
 
 use super::CliError;
-
-const OUTPUT_BUFFER_CAPACITY: usize = 1024 * 1024;
-// Batches are filtered in parallel, so larger batches amortize rayon's
-// per-batch fan-out now that each chain's sequence access is an in-memory
-// slice. MAX_BATCH_BLOCKS still caps the peak memory held by a single batch.
-const MAX_BATCH_CHAINS: usize = 1_024;
-const MAX_BATCH_BLOCKS: usize = 262_144;
+use super::batch::for_chains;
+use super::output::CompressArgs;
 
 /// Command-line arguments for the anti-repeat subcommand.
 ///
@@ -30,7 +22,7 @@ const MAX_BATCH_BLOCKS: usize = 262_144;
 /// # Examples
 ///
 /// ```bash
-/// chaintools anti-repeat --reference target.2bit --query query.2bit --chain input.chain --out-chain filtered.chain
+/// chaintools anti-repeat --reference reference.2bit --query query.2bit --chain input.chain --out-chain filtered.chain
 /// ```
 #[derive(Debug, Args)]
 pub struct AntiRepeatArgs {
@@ -66,12 +58,8 @@ pub struct AntiRepeatArgs {
     )]
     out_chain: Option<PathBuf>,
 
-    #[arg(
-        short = 'G',
-        long = "gzip",
-        help = "Compress anti-repeat output with gzip. Requires the `gzip` feature."
-    )]
-    gzip: bool,
+    #[command(flatten)]
+    compression: CompressArgs,
 
     #[arg(
         short = 'm',
@@ -112,7 +100,7 @@ pub struct AntiRepeatArgs {
 ///
 /// ```bash
 /// # Filter repeats using 2bit files
-/// chaintools anti-repeat --reference target.2bit --query query.2bit --chain input.chain --out-chain filtered.chain
+/// chaintools anti-repeat --reference reference.2bit --query query.2bit --chain input.chain --out-chain filtered.chain
 ///
 /// # Filter from stdin with gzip output
 /// chaintools anti-repeat --reference ref.2bit --query qry.2bit --gzip > output.chain.gz
@@ -128,11 +116,19 @@ where
     W: Write,
     E: Write,
 {
-    validate_output_args(&args)?;
+    let encoding = args.compression.encoding(args.out_chain.as_deref())?;
     super::ensure_inputs_exist(
         &[("reference", &args.reference), ("query", &args.query)],
         &[("input chain", args.chain.as_deref())],
     )?;
+    if let Some(output) = &args.out_chain {
+        let inputs = [
+            ("chain", args.chain.as_deref()),
+            ("reference", Some(&*args.reference)),
+            ("query", Some(&*args.query)),
+        ];
+        super::validate_distinct_paths("--out-chain", output, &inputs)?;
+    }
 
     log::info!(
         "anti-repeat: reference={}, query={}, min_score={}, no_check_score={}",
@@ -177,36 +173,13 @@ where
         None => AntiRepeatEngine::new(&args.reference, &args.query, config)?,
     };
 
-    #[cfg(feature = "gzip")]
-    if args.gzip {
-        let writer = open_output_writer(&args, stdout)?;
-        let mut encoder = GzEncoder::new(writer, Compression::fast());
-        if let Some(path) = &args.chain {
-            let mut reader = StreamingReader::from_path(path)?;
-            process_stream(&mut reader, &engine, &mut encoder)?;
-        } else {
-            let mut reader = StreamingReader::new(stdin);
-            process_stream(&mut reader, &engine, &mut encoder)?;
-        }
-        encoder.try_finish()?;
-        encoder.get_mut().flush()?;
-        return Ok(());
-    }
-
-    let mut writer = open_output_writer(&args, stdout)?;
-    if let Some(path) = &args.chain {
-        let mut reader = StreamingReader::from_path(path)?;
-        process_stream(&mut reader, &engine, &mut writer)?;
-    } else {
-        let mut reader = StreamingReader::new(stdin);
-        process_stream(&mut reader, &engine, &mut writer)?;
-    }
-    writer.flush()?;
-    Ok(())
+    encoding.write_to(args.out_chain.as_deref(), stdout, |mut out| {
+        process(&args, stdin, &engine, &mut out)
+    })
 }
 
 /// Distinct reference and query sequence names referenced by a chain file.
-type ReferencedNames = (HashSet<Vec<u8>>, HashSet<Vec<u8>>);
+pub(super) type ReferencedNames = (HashSet<Vec<u8>>, HashSet<Vec<u8>>);
 
 /// Collects the reference and query sequence names referenced by a chain file.
 ///
@@ -224,335 +197,98 @@ type ReferencedNames = (HashSet<Vec<u8>>, HashSet<Vec<u8>>);
 /// # Output
 ///
 /// Returns `Ok((reference_names, query_names))` or `Err(CliError)` on failure
-fn collect_referenced_names(path: &Path) -> Result<ReferencedNames, CliError> {
-    let mut reader = StreamingReader::from_path(path)?;
-    let mut reference_names = HashSet::new();
-    let mut query_names = HashSet::new();
-    while let Some(header) = reader.next_header()? {
-        if !reference_names.contains(header.reference_name.as_slice()) {
-            reference_names.insert(header.reference_name.clone());
-        }
-        if !query_names.contains(header.query_name.as_slice()) {
-            query_names.insert(header.query_name.clone());
-        }
-        reader.skip_blocks()?;
-    }
-    Ok((reference_names, query_names))
+pub(super) fn collect_referenced_names(path: &Path) -> Result<ReferencedNames, CliError> {
+    let mut names = ReferencedNames::default();
+    for_chains(
+        std::slice::from_ref(&path.to_path_buf()),
+        &mut io::empty(),
+        &mut io::sink(),
+        |_| {},
+        |reader, _, (reference_names, query_names): &mut ReferencedNames| {
+            while let Some(header) = reader.next_header()? {
+                if !reference_names.contains(header.reference_name.as_slice()) {
+                    reference_names.insert(header.reference_name);
+                }
+                if !query_names.contains(header.query_name.as_slice()) {
+                    query_names.insert(header.query_name);
+                }
+                reader.skip_blocks()?;
+            }
+            Ok(())
+        },
+        |(reference_names, query_names)| {
+            names.0.extend(reference_names);
+            names.1.extend(query_names);
+            Ok(())
+        },
+    )?;
+    Ok(names)
 }
 
-/// Validates output arguments for anti-repeat command.
-///
-/// Checks that gzip output is only used when the gzip feature is enabled.
-///
-/// # Arguments
-///
-/// * `_args` - Anti-repeat command arguments
-///
-/// # Output
-///
-/// Returns `Ok(())` if valid or `Err(CliError)` if invalid
-#[cfg(feature = "gzip")]
-fn validate_output_args(_args: &AntiRepeatArgs) -> Result<(), CliError> {
-    Ok(())
-}
-
-/// Validates output arguments for anti-repeat command.
-///
-/// Returns an error if gzip is requested but the gzip feature is not enabled.
-///
-/// # Arguments
-///
-/// * `args` - Anti-repeat command arguments
-///
-/// # Output
-///
-/// Returns `Ok(())` if valid or `Err(CliError)` if gzip requested without feature
-///
-/// # Examples
-///
-/// ```
-/// use chaintools::cli::anti_repeat::{validate_output_args, AntiRepeatArgs};
-/// use chaintools::CliError;
-///
-/// let args = AntiRepeatArgs::test_validate_args(vec!["chaintools", "--in", "file.chain"]);
-/// assert!(validate_output_args(&args).is_ok());
-///
-/// let args = AntiRepeatArgs::test_validate_args(vec!["chaintools", "--in", "file.chain", "--gzip"]);
-/// assert!(matches!(validate_output_args(&args), Err(CliError::Message(_))));
-/// ```
-#[cfg(not(feature = "gzip"))]
-fn validate_output_args(args: &AntiRepeatArgs) -> Result<(), CliError> {
-    if args.gzip {
-        return Err(CliError::Message(
-            "--gzip requires chaintools to be built with the `gzip` feature".to_owned(),
-        ));
-    }
-    Ok(())
-}
-
-/// Processes chains from a streaming reader through the anti-repeat engine.
-///
-/// Reads chains from the reader, batches them, and writes passing chains to the writer.
-/// Batches are flushed when reaching size or block limits.
-///
-/// # Arguments
-///
-/// * `reader` - Streaming reader for input chains
-/// * `engine` - Anti-repeat filter engine
-/// * `writer` - Output writer for filtered chains
-///
-/// # Output
-///
-/// Returns `Ok(())` on success or `Err(CliError)` on failure
-fn process_stream<R: BufRead, W: Write>(
-    reader: &mut StreamingReader<R>,
+/// Writes the chains of the input that pass the anti-repeat engine, in their order,
+/// with the metadata lines between them.
+fn process<R: BufRead, W: Write>(
+    args: &AntiRepeatArgs,
+    stdin: &mut R,
     engine: &AntiRepeatEngine,
     writer: &mut W,
 ) -> Result<(), CliError> {
-    let mut pending = Vec::new();
-    let mut pending_blocks = 0usize;
-    let mut stats = AntiRepeatStats::default();
-
-    while let Some(item) = reader.next_item()? {
-        match item {
-            StreamItem::MetaLine(line) => {
-                flush_pending(&mut pending, engine, writer, &mut stats)?;
-                pending_blocks = 0;
-                writer.write_all(&line)?;
-                writer.write_all(b"\n")?;
-            }
-            StreamItem::Header(header) => {
-                let blocks = reader.read_blocks(header.offset)?;
-                pending_blocks = pending_blocks.saturating_add(blocks.len());
-                pending.push(header.into_chain(blocks));
-                if pending.len() >= MAX_BATCH_CHAINS || pending_blocks >= MAX_BATCH_BLOCKS {
-                    flush_pending(&mut pending, engine, writer, &mut stats)?;
-                    pending_blocks = 0;
+    let mut read = 0;
+    let mut kept = 0;
+    let mut batches = 0;
+    for_chains(
+        args.chain.as_slice(),
+        stdin,
+        writer,
+        |input| log::debug!("checking {input}"),
+        |reader, out, (read, kept): &mut (u64, u64)| {
+            let mut blocks = Vec::new();
+            let mut out = LineWriter::new(out);
+            while let Some(item) = reader.next_item()? {
+                match item {
+                    StreamItem::MetaLine(line) => {
+                        out.text(&line)?;
+                        out.text(b"\n")?;
+                    }
+                    StreamItem::Header(header) => {
+                        reader.read_blocks_into(header.offset, &mut blocks)?;
+                        let chain = header.into_chain(blocks);
+                        *read += 1;
+                        if engine.chain_passes(&chain)? {
+                            *kept += 1;
+                            out.header(&chain, chain.id)?;
+                            out.blocks(&chain.blocks)?;
+                        }
+                        blocks = chain.blocks;
+                    }
                 }
             }
-        }
-    }
-
-    flush_pending(&mut pending, engine, writer, &mut stats)?;
+            Ok(out.finish()?)
+        },
+        |new| {
+            log::debug!(
+                "flushed batch: {} read, {} kept, {} dropped",
+                new.0,
+                new.1,
+                new.0 - new.1
+            );
+            read += new.0;
+            kept += new.1;
+            batches += 1;
+            Ok(())
+        },
+    )?;
 
     super::log_summary(
         "anti-repeat",
         &[
-            ("read", stats.read),
-            ("kept", stats.kept),
-            ("dropped", stats.read - stats.kept),
-            ("batches", stats.batches),
+            ("read", read),
+            ("kept", kept),
+            ("dropped", read - kept),
+            ("batches", batches),
         ],
     );
     Ok(())
-}
-
-/// Running counts accumulated while streaming through the anti-repeat engine.
-#[derive(Default)]
-struct AntiRepeatStats {
-    read: u64,
-    kept: u64,
-    batches: u64,
-}
-
-/// Flushes pending chains through the anti-repeat engine.
-///
-/// Takes all pending chains, filters them using the anti-repeat engine,
-/// and writes the resulting chains to the output writer.
-///
-/// # Arguments
-///
-/// * `pending` - Vector of pending chains to process
-/// * `engine` - Anti-repeat filter engine
-/// * `writer` - Output writer
-///
-/// # Output
-///
-/// Returns `Ok(())` on success or `Err(CliError)` on failure
-///
-/// # Examples
-///
-/// ```ignore
-/// use chaintools::cli::anti_repeat::flush_pending;
-/// use chaintools::cli::anti_repeat::AntiRepeatEngine;
-/// use chaintools::OwnedChain;
-///
-/// let mut pending = vec![];
-/// let engine = AntiRepeatEngine::new(100);
-/// let mut writer = Vec::new();
-/// let _ = flush_pending(&mut pending, &engine, &mut writer);
-/// ```
-fn flush_pending<W: Write>(
-    pending: &mut Vec<OwnedChain>,
-    engine: &AntiRepeatEngine,
-    writer: &mut W,
-    stats: &mut AntiRepeatStats,
-) -> Result<(), CliError> {
-    if pending.is_empty() {
-        return Ok(());
-    }
-
-    let batch = std::mem::take(pending);
-    let read = batch.len() as u64;
-    let kept_chains = filter_batch(batch, engine)?;
-    let kept = kept_chains.len() as u64;
-    for chain in &kept_chains {
-        write_chain_dense(writer, chain)?;
-    }
-
-    stats.read += read;
-    stats.kept += kept;
-    stats.batches += 1;
-    log::debug!(
-        "flushed batch: {read} read, {kept} kept, {} dropped",
-        read - kept
-    );
-    Ok(())
-}
-
-/// Filters a batch of chains using parallel processing.
-///
-/// Uses Rayon to process chains in parallel, checking each against the anti-repeat engine.
-///
-/// # Arguments
-///
-/// * `batch` - Vector of chains to filter
-/// * `engine` - Anti-repeat filter engine
-///
-/// # Output
-///
-/// Returns `Ok(Vec<OwnedChain>)` containing chains that pass the filter
-///
-/// # Examples
-///
-/// ```ignore
-/// use chaintools::cli::anti_repeat::{filter_batch, AntiRepeatEngine};
-///
-/// let engine = AntiRepeatEngine::default();
-/// let batch = vec![chain1, chain2, chain3];
-/// let filtered = filter_batch(batch, &engine)?;
-/// ```
-#[cfg(feature = "parallel")]
-fn filter_batch(
-    batch: Vec<OwnedChain>,
-    engine: &AntiRepeatEngine,
-) -> Result<Vec<OwnedChain>, CliError> {
-    use rayon::prelude::*;
-
-    let results: Vec<Result<Option<OwnedChain>, chaintools::ChainError>> = batch
-        .into_par_iter()
-        .map(|chain| {
-            if engine.chain_passes(&chain)? {
-                Ok(Some(chain))
-            } else {
-                Ok(None)
-            }
-        })
-        .collect();
-
-    let mut kept = Vec::new();
-    for result in results {
-        if let Some(chain) = result? {
-            kept.push(chain);
-        }
-    }
-    Ok(kept)
-}
-
-/// Filters a batch of chains using sequential processing.
-///
-/// Processes chains sequentially when the parallel feature is not enabled.
-///
-/// # Arguments
-///
-/// * `batch` - Vector of chains to filter
-/// * `engine` - Anti-repeat filter engine
-///
-/// # Output
-///
-/// Returns `Ok(Vec<OwnedChain>)` containing chains that pass the filter
-///
-/// # Examples
-///
-/// ```ignore
-/// use chaintools::cli::anti_repeat::{filter_batch, AntiRepeatEngine};
-///
-/// let engine = AntiRepeatEngine::default();
-/// let batch = vec![chain1, chain2, chain3];
-/// let filtered = filter_batch(batch, &engine)?;
-/// ```
-#[cfg(not(feature = "parallel"))]
-fn filter_batch(
-    batch: Vec<OwnedChain>,
-    engine: &AntiRepeatEngine,
-) -> Result<Vec<OwnedChain>, CliError> {
-    let mut kept = Vec::new();
-    for chain in batch {
-        if engine.chain_passes(&chain)? {
-            kept.push(chain);
-        }
-    }
-    Ok(kept)
-}
-
-enum OutputWriter<'a, W: Write> {
-    Stdout(&'a mut W),
-    File(BufWriter<File>),
-}
-
-impl<W: Write> Write for OutputWriter<'_, W> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        match self {
-            OutputWriter::Stdout(writer) => writer.write(buf),
-            OutputWriter::File(writer) => writer.write(buf),
-        }
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        match self {
-            OutputWriter::Stdout(writer) => writer.flush(),
-            OutputWriter::File(writer) => writer.flush(),
-        }
-    }
-}
-
-/// Opens the output writer based on arguments.
-///
-/// Returns a writer that writes to either stdout or a file.
-///
-/// # Arguments
-///
-/// * `args` - Anti-repeat command arguments
-/// * `stdout` - Standard output writer
-///
-/// # Output
-///
-/// Returns `Ok(OutputWriter)` for writing filtered chains
-///
-/// # Examples
-///
-/// ```ignore
-/// use chaintools::cli::anti_repeat::open_output_writer;
-/// use chaintools::AntiRepeatArgs;
-/// use std::io::BufWriter;
-///
-/// let args = AntiRepeatArgs::test_validate_args(vec!["chaintools"]);
-/// let mut stdout = BufWriter::new(Vec::new());
-/// let writer = open_output_writer(&args, &mut stdout).unwrap();
-/// ```
-fn open_output_writer<'a, W: Write>(
-    args: &AntiRepeatArgs,
-    stdout: &'a mut W,
-) -> Result<OutputWriter<'a, W>, CliError> {
-    if let Some(path) = &args.out_chain {
-        let file = File::create(path)?;
-        Ok(OutputWriter::File(BufWriter::with_capacity(
-            OUTPUT_BUFFER_CAPACITY,
-            file,
-        )))
-    } else {
-        Ok(OutputWriter::Stdout(stdout))
-    }
 }
 
 #[cfg(test)]
@@ -561,7 +297,7 @@ mod tests {
     use clap::Parser;
     #[cfg(feature = "gzip")]
     use flate2::{Compression, read::MultiGzDecoder, write::GzEncoder};
-    use std::fs;
+    use std::fs::{self, File};
     #[cfg(feature = "gzip")]
     use std::io::Read;
     use std::io::{BufWriter, Cursor};
@@ -638,13 +374,13 @@ mod tests {
         let cli = Harness::try_parse_from([
             "chaintools",
             "--reference",
-            "target.2bit",
+            "reference.2bit",
             "--query",
             "query.2bit",
         ])
         .expect("anti-repeat arguments should parse");
 
-        assert_eq!(cli.args.reference, PathBuf::from("target.2bit"));
+        assert_eq!(cli.args.reference, PathBuf::from("reference.2bit"));
         assert_eq!(cli.args.query, PathBuf::from("query.2bit"));
         assert!(cli.args.chain.is_none());
         assert!(cli.args.out_chain.is_none());
@@ -672,7 +408,7 @@ mod tests {
                 query,
                 chain: None,
                 out_chain: None,
-                gzip: false,
+                compression: CompressArgs::default(),
                 min_score: 5_000,
                 no_check_score: 200_000,
             },
@@ -700,7 +436,7 @@ mod tests {
                 query,
                 chain: None,
                 out_chain: None,
-                gzip: false,
+                compression: CompressArgs::default(),
                 min_score: 5_000,
                 no_check_score: 200_000,
             },
@@ -729,7 +465,7 @@ mod tests {
                 query: temp.path().join("missing.2bit"),
                 chain: None,
                 out_chain: None,
-                gzip: false,
+                compression: CompressArgs::default(),
                 min_score: 5_000,
                 no_check_score: 200_000,
             },
@@ -759,7 +495,7 @@ mod tests {
                 query,
                 chain: Some(temp.path().join("missing.chain")),
                 out_chain: None,
-                gzip: false,
+                compression: CompressArgs::default(),
                 min_score: 5_000,
                 no_check_score: 200_000,
             },
@@ -795,7 +531,7 @@ mod tests {
                 query,
                 chain: None,
                 out_chain: None,
-                gzip: false,
+                compression: CompressArgs::default(),
                 min_score: 5_000,
                 no_check_score: 200_000,
             },
@@ -826,7 +562,7 @@ mod tests {
                 query,
                 chain: None,
                 out_chain: None,
-                gzip: false,
+                compression: CompressArgs::default(),
                 min_score: 5_000,
                 no_check_score: 200_000,
             },
@@ -851,7 +587,7 @@ mod tests {
                 query,
                 chain: None,
                 out_chain: None,
-                gzip: false,
+                compression: CompressArgs::default(),
                 min_score: 5_000,
                 no_check_score: 200_000,
             },
@@ -876,7 +612,7 @@ mod tests {
                 query,
                 chain: None,
                 out_chain: None,
-                gzip: false,
+                compression: CompressArgs::default(),
                 min_score: 5_000,
                 no_check_score: 200_000,
             },
@@ -911,7 +647,7 @@ mod tests {
                 query,
                 chain: Some(chain_path),
                 out_chain: None,
-                gzip: false,
+                compression: CompressArgs::default(),
                 min_score: 5_000,
                 no_check_score: 200_000,
             },
@@ -940,7 +676,7 @@ mod tests {
                 query,
                 chain: None,
                 out_chain: None,
-                gzip: false,
+                compression: CompressArgs::default(),
                 min_score: 5_000,
                 no_check_score: 200_000,
             },
@@ -970,7 +706,10 @@ mod tests {
                 query,
                 chain: None,
                 out_chain: Some(output.clone()),
-                gzip: true,
+                compression: CompressArgs {
+                    gzip: true,
+                    ..CompressArgs::default()
+                },
                 min_score: 5_000,
                 no_check_score: 200_000,
             },

@@ -8,7 +8,7 @@ use crate::{Block, ChainError, OwnedChain, OwnedChainHeader, Strand};
 /// Writes a chain in dense format to a writer.
 ///
 /// Writes the chain header followed by block lines in the dense format:
-/// `size [dt dq]` on each line, where dt and dq are only written for non-final blocks.
+/// `size [dr dq]` on each line, where dr and dq are only written for non-final blocks.
 ///
 /// # Arguments
 ///
@@ -76,7 +76,7 @@ pub fn write_chain_dense_with_id<W: Write>(
 /// Writes a chain header line.
 ///
 /// Writes the "chain" header line with all chain metadata in the standard format:
-/// `chain score tName tSize tStrand tStart tEnd qName qSize qStrand qStart qEnd id`
+/// `chain score rName rSize rStrand rStart rEnd qName qSize qStrand qStart qEnd id`
 ///
 /// # Arguments
 ///
@@ -144,32 +144,14 @@ where
     W: Write,
     C: ChainLike,
 {
-    write!(writer, "chain {} ", chain.score())?;
-    writer.write_all(chain.reference_name())?;
-    write!(
-        writer,
-        " {} {} {} {} ",
-        chain.reference_size(),
-        strand_to_byte(chain.reference_strand()) as char,
-        chain.reference_start(),
-        chain.reference_end()
-    )?;
-    writer.write_all(chain.query_name())?;
-    writeln!(
-        writer,
-        " {} {} {} {} {}",
-        chain.query_size(),
-        strand_to_byte(chain.query_strand()) as char,
-        chain.query_start(),
-        chain.query_end(),
-        id
-    )?;
-    Ok(())
+    let mut line = LineWriter::new(writer);
+    line.header(chain, id)?;
+    line.finish()
 }
 
 /// Writes block lines in dense format.
 ///
-/// Writes each block on its own line: `size [dt dq]` where dt (target gap)
+/// Writes each block on its own line: `size [dr dq]` where dr (reference gap)
 /// and dq (query gap) are only included for non-final blocks. Adds a blank
 /// line after the last block.
 ///
@@ -197,15 +179,197 @@ where
 /// write_dense_blocks(&mut buf, &blocks)?;
 /// ```
 pub fn write_dense_blocks<W: Write>(writer: &mut W, blocks: &[Block]) -> Result<(), ChainError> {
-    for (index, block) in blocks.iter().enumerate() {
-        write!(writer, "{}", block.size)?;
-        if index + 1 < blocks.len() {
-            write!(writer, "\t{}\t{}", block.gap_reference, block.gap_query)?;
+    let mut line = LineWriter::new(writer);
+    line.blocks(blocks)?;
+    line.finish()
+}
+
+/// Puts chains, text and numbers together in a small buffer before a writer.
+///
+/// Chain files are mostly short numbers. This writes them several times faster
+/// than `write!`, and hands them on in larger pieces. One for many chains is
+/// faster than one for each. [`LineWriter::finish`] should be called at the end:
+/// dropping it writes the last piece as well, but hides an error of the writer.
+///
+/// # Examples
+///
+/// ```
+/// use chaintools::io::writer::LineWriter;
+///
+/// let mut out = Vec::new();
+/// let mut line = LineWriter::new(&mut out);
+/// line.text(b"size ")?;
+/// line.number(16, b'\t')?;
+/// line.signed(-7, b'\n')?;
+/// line.finish()?;
+/// assert_eq!(out, b"size 16\t-7\n");
+/// # Ok::<(), chaintools::ChainError>(())
+/// ```
+pub struct LineWriter<'a, W: Write> {
+    out: &'a mut W,
+    buffer: [u8; LINE_BUFFER],
+    filled: usize,
+    passed_on: usize,
+}
+
+const LINE_BUFFER: usize = 4096;
+/// The room that a number and the byte behind it need: the longest has 20 digits,
+/// and digits are stored eight at a time.
+const NUMBER: usize = 3 * 8 + 1;
+
+/// The last eight digits of `n` as the bytes 0 to 9, the first digit lowest.
+#[inline]
+fn eight_digits(n: u64) -> u64 {
+    // Halves of four digits, quarters of two, then single digits, side by side in
+    // one word. The factors are 1/100 and 1/10 for numbers as small as these.
+    let halves = (n / 10_000) | ((n % 10_000) << 32);
+    let upper = ((halves * 10_486) >> 20) & 0x7f_0000_007f;
+    let quarters = upper | (halves - 100 * upper) << 16;
+    let tens = ((quarters * 103) >> 10) & 0x000f_000f_000f_000f;
+    tens | (quarters - 10 * tens) << 8
+}
+
+const ZEROS: u64 = u64::from_le_bytes([b'0'; 8]);
+
+impl<'a, W: Write> LineWriter<'a, W> {
+    /// Starts with an empty buffer before `out`.
+    pub fn new(out: &'a mut W) -> Self {
+        LineWriter {
+            out,
+            buffer: [0; LINE_BUFFER],
+            filled: 0,
+            passed_on: 0,
         }
-        writer.write_all(b"\n")?;
     }
-    writer.write_all(b"\n")?;
-    Ok(())
+
+    /// The number of bytes that were added so far.
+    pub fn written(&self) -> usize {
+        self.passed_on + self.filled
+    }
+
+    /// Adds text as it is.
+    #[inline]
+    pub fn text(&mut self, text: &[u8]) -> Result<(), ChainError> {
+        if text.len() > LINE_BUFFER - self.filled {
+            self.pass_on()?;
+            if text.len() > LINE_BUFFER {
+                self.passed_on += text.len();
+                return Ok(self.out.write_all(text)?);
+            }
+        }
+        self.buffer[self.filled..self.filled + text.len()].copy_from_slice(text);
+        self.filled += text.len();
+        Ok(())
+    }
+
+    /// Adds a number and the byte that ends it.
+    #[inline]
+    pub fn number(&mut self, n: u64, end: u8) -> Result<(), ChainError> {
+        if NUMBER > LINE_BUFFER - self.filled {
+            self.pass_on()?;
+        }
+        const EIGHT: u64 = 100_000_000;
+        if n < EIGHT {
+            self.first_digits(n);
+        } else {
+            if n < EIGHT * EIGHT {
+                self.first_digits(n / EIGHT);
+            } else {
+                self.first_digits(n / EIGHT / EIGHT);
+                self.eight(eight_digits(n / EIGHT % EIGHT) + ZEROS, 8);
+            }
+            self.eight(eight_digits(n % EIGHT) + ZEROS, 8);
+        }
+        self.buffer[self.filled] = end;
+        self.filled += 1;
+        Ok(())
+    }
+
+    /// Adds a number of at most eight digits without zeros before it.
+    #[inline]
+    fn first_digits(&mut self, n: u64) {
+        let digits = eight_digits(n);
+        // At least one digit stays, also of a zero.
+        let zeros = (digits.trailing_zeros() / 8).min(7);
+        self.eight((digits + ZEROS) >> (8 * zeros), 8 - zeros as usize);
+    }
+
+    /// Adds the first `length` of eight bytes.
+    #[inline]
+    fn eight(&mut self, bytes: u64, length: usize) {
+        self.buffer[self.filled..self.filled + 8].copy_from_slice(&bytes.to_le_bytes());
+        self.filled += length;
+    }
+
+    /// Adds a number, with its sign if it is negative, and the byte that ends it.
+    #[inline]
+    pub fn signed(&mut self, n: i64, end: u8) -> Result<(), ChainError> {
+        if n < 0 {
+            self.text(b"-")?;
+        }
+        self.number(n.unsigned_abs(), end)
+    }
+
+    /// Adds the header line of a chain, with `id` in place of its own.
+    pub fn header<C: ChainLike>(&mut self, chain: &C, id: u64) -> Result<(), ChainError> {
+        self.text(b"chain ")?;
+        self.signed(chain.score(), b' ')?;
+        for (name, size, strand, start, end) in [
+            (
+                chain.reference_name(),
+                chain.reference_size(),
+                chain.reference_strand(),
+                chain.reference_start(),
+                chain.reference_end(),
+            ),
+            (
+                chain.query_name(),
+                chain.query_size(),
+                chain.query_strand(),
+                chain.query_start(),
+                chain.query_end(),
+            ),
+        ] {
+            self.text(name)?;
+            self.text(b" ")?;
+            self.number(u64::from(size), b' ')?;
+            self.text(&[strand_to_byte(strand), b' '])?;
+            self.number(u64::from(start), b' ')?;
+            self.number(u64::from(end), b' ')?;
+        }
+        self.number(id, b'\n')
+    }
+
+    /// Adds dense block lines and the blank line that ends the chain. The gaps of
+    /// the last block are left out.
+    pub fn blocks(&mut self, blocks: &[Block]) -> Result<(), ChainError> {
+        if let Some((last, inner)) = blocks.split_last() {
+            for block in inner {
+                self.number(u64::from(block.size), b'\t')?;
+                self.number(u64::from(block.gap_reference), b'\t')?;
+                self.number(u64::from(block.gap_query), b'\n')?;
+            }
+            self.number(u64::from(last.size), b'\n')?;
+        }
+        self.text(b"\n")
+    }
+
+    /// Hands the rest on to the writer.
+    pub fn finish(mut self) -> Result<(), ChainError> {
+        self.pass_on()
+    }
+
+    fn pass_on(&mut self) -> Result<(), ChainError> {
+        let filled = std::mem::take(&mut self.filled);
+        self.passed_on += filled;
+        Ok(self.out.write_all(&self.buffer[..filled])?)
+    }
+}
+
+impl<W: Write> Drop for LineWriter<'_, W> {
+    fn drop(&mut self) {
+        let _ = self.pass_on();
+    }
 }
 
 /// Writes one metadata/comment line followed by a newline.
@@ -386,5 +550,30 @@ fn writer_error(message: impl Into<String>) -> ChainError {
     ChainError::Format {
         offset: 0,
         msg: message.into().into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_are_written_as_the_standard_library_does() {
+        let (mut out, mut expected) = (Vec::new(), String::new());
+        let mut line = LineWriter::new(&mut out);
+        let mut n = 0u64;
+        while n < u64::MAX / 3 {
+            for n in [n, n.wrapping_mul(10), u64::MAX - n] {
+                line.number(n, b' ').unwrap();
+                line.signed(n as i64, b'\n').unwrap();
+                expected += &format!("{n} {}\n", n as i64);
+            }
+            n += n / 7 + 1;
+        }
+        let long = [b'x'; 2 * LINE_BUFFER];
+        line.text(&long).unwrap();
+        line.finish().unwrap();
+        expected += std::str::from_utf8(&long).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), expected);
     }
 }

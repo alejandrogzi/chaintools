@@ -1,9 +1,9 @@
 [package]
 name = "chaintools"
-version = "0.0.14"
+version = "0.0.15"
 edition = "2024"
 authors = ["alejandrogzi <alejandrxgzi@gmail.com>"]
-license = "MIT"
+license = "Apache-2.0"
 description = "work with .chain files in Rust"
 homepage = "https://github.com/alejandrogzi/chaintools"
 repository = "https://github.com/alejandrogzi/chaintools"
@@ -15,8 +15,18 @@ default-run = "chaintools"
 default = ["mmap"]
 cli = ["dep:clap", "dep:genepred", "dep:log", "dep:simple_logger", "sequence", "write", "dep:num_cpus", "dep:rust-lapper", "parallel"]
 mmap = ["memmap2"]
-gzip = ["dep:flate2", "flate2/zlib-rs", "genepred?/gzip"]
+# BGZF output, BGZF and gzip input. Needs a C compiler, for libdeflate.
+gzip = ["dep:flate2", "flate2/zlib-rs", "dep:libdeflater"]
+# zstd output and input. Needs a C compiler, for zstd.
+zstd = ["dep:zstd"]
 parallel = ["rayon"]
+# Chains as a table in Parquet files, and the commands that ask it. Needs a C
+# compiler, for zstd.
+table = ["dep:parquet", "dep:bytes", "dep:crc32fast", "parallel"]
+# The command `sql`: DuckDB inside chaintools. Needs a C++ compiler, builds for
+# several minutes and makes the program ten times as large, so it is not part of
+# the usual build.
+sql = ["dep:duckdb", "cli", "table"]
 index = []
 write = []
 sequence = ["dep:twobit"]
@@ -25,20 +35,26 @@ sequence = ["dep:twobit"]
 bam = ["dep:noodles-bam", "dep:noodles-core", "dep:noodles-sam"]
 
 [dependencies]
+bytes = { version = "1", optional = true }
 clap = { version = "4", features = ["derive"], optional = true }
+crc32fast = { version = "1", optional = true }
+duckdb = { version = "1.20001", optional = true, features = ["bundled", "parquet", "vscalar"] }
 flate2 = { version = "1", optional = true, default-features = false }
 genepred = { version = "0.0.16", optional = true }
+libdeflater = { version = "1.27", optional = true }
 memchr = "2"
 memmap2 = { version = "0.9", optional = true }
 noodles-bam = { version = "0.94", optional = true }
 noodles-core = { version = "0.20", optional = true }
 noodles-sam = { version = "0.89", optional = true }
+parquet = { version = "60", optional = true, default-features = false, features = ["zstd"] }
 rayon = { version = "1", optional = true }
 rust-lapper = { version = "1", optional = true }
 log = { version = "0.4.29", optional = true }
 simple_logger = { version = "5.2.0", optional = true, features = ["stderr"] }
 twobit = { version = "0.2.2", optional = true }
 num_cpus = { version = "1.17.0", optional = true }
+zstd = { version = "0.13", optional = true, default-features = false }
 
 [[bin]]
 name = "chaintools"

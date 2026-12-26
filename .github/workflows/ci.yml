@@ -26,4 +26,21 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: cargo test 
-        run: cargo test --all-targets --all-features --manifest-path=Cargo.toml
+        run: cargo test --all-targets --features cli,gzip,zstd,bam,table,index --manifest-path=Cargo.toml
+
+  # DuckDB takes many minutes to build, so what needs it is tested apart.
+  sql:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: cargo test
+        run: cargo test --all-features --test table --manifest-path=Cargo.toml

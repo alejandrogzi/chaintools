@@ -4,23 +4,24 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::fs::File;
-use std::io::{BufRead, BufWriter, Write};
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
-use chaintools::{ChainError, OwnedChain, Strand, StreamingReader};
+use chaintools::io::storage::open_text;
+use chaintools::{ChainError, OwnedChain, Strand};
 use clap::{Args, ValueEnum};
 use genepred::writer::TargetFormat;
 use genepred::{Bed3, Bed6, Bed12, BedFormat, GenePred, Reader, Strand as BedStrand, Writer};
 use rust_lapper::{Interval, Lapper};
 
 use super::CliError;
+use super::output::{CompressArgs, open_chains, threads};
 
-const OUTPUT_BUFFER_CAPACITY: usize = 1024 * 1024;
 const DEFAULT_MIN_MATCH: f64 = 0.95;
 
 /// Command-line arguments for the liftover subcommand.
 ///
-/// Maps intervals given on a chain's reference/target assembly onto its query
+/// Maps intervals given on a chain's reference assembly onto its query
 /// assembly. No genome sequence is needed: a chain carries all the geometry.
 /// For the opposite direction, swap the chain first (`chaintools swap`).
 ///
@@ -35,7 +36,7 @@ pub struct LiftoverArgs {
         short = 'c',
         long = "chain",
         value_name = "PATH",
-        help = "Path to the .chain file mapping reference/target coordinates onto query coordinates."
+        help = "Path to the .chain file mapping reference coordinates onto query coordinates."
     )]
     chain: PathBuf,
 
@@ -43,7 +44,7 @@ pub struct LiftoverArgs {
         short = 'b',
         long = "bed",
         value_name = "PATH",
-        help = "Path to the input BED file, in reference/target coordinates."
+        help = "Path to the input BED file, in reference coordinates."
     )]
     bed: PathBuf,
 
@@ -85,6 +86,9 @@ pub struct LiftoverArgs {
         help = "Emit every qualifying mapping instead of rejecting records that several chains can place."
     )]
     multiple: bool,
+
+    #[command(flatten)]
+    compression: CompressArgs,
 }
 
 /// BED widths supported by liftover.
@@ -132,6 +136,14 @@ where
     E: Write,
 {
     validate_min_match(args.min_match)?;
+    let output = args.output.as_deref();
+    let (encoding, unmapped) = match args.unmapped.as_deref() {
+        Some(path) => {
+            let [encoding, unmapped] = args.compression.encodings([output, Some(path)])?;
+            (encoding, Some((unmapped, path)))
+        }
+        None => (args.compression.encoding(output)?, None),
+    };
     super::ensure_inputs_exist(&[("chain", &args.chain), ("BED", &args.bed)], &[])?;
     validate_output_paths(&args)?;
 
@@ -154,25 +166,15 @@ where
         log::warn!("chain file contains no chains: every record will be unmapped");
     }
 
-    let mut unmapped = match &args.unmapped {
-        Some(path) => Some(BufWriter::new(File::create(path)?)),
-        None => None,
+    let mut lift = |unmapped: Option<&mut dyn Write>| {
+        encoding.write_to(output, stdout, |mut out| {
+            lift_stream(&args, &index, &mut out, unmapped)
+        })
     };
-
-    let stats = if let Some(path) = &args.output {
-        let mut writer = BufWriter::with_capacity(OUTPUT_BUFFER_CAPACITY, File::create(path)?);
-        let stats = lift_stream(&args, &index, &mut writer, &mut unmapped)?;
-        writer.flush()?;
-        stats
-    } else {
-        let stats = lift_stream(&args, &index, stdout, &mut unmapped)?;
-        stdout.flush()?;
-        stats
+    let stats = match unmapped {
+        Some((encoding, path)) => encoding.write(File::create(path)?, |out| lift(Some(out)))?,
+        None => lift(None)?,
     };
-
-    if let Some(writer) = &mut unmapped {
-        writer.flush()?;
-    }
 
     super::log_summary(
         "liftover",
@@ -216,12 +218,12 @@ fn validate_output_paths(args: &LiftoverArgs) -> Result<(), CliError> {
         ("--unmapped", args.unmapped.as_deref()),
     ] {
         if let Some(path) = path {
-            super::validate_distinct_paths(label, path, Some(&args.chain))?;
-            super::validate_distinct_paths(label, path, Some(&args.bed))?;
+            let inputs = [("chain", Some(&*args.chain)), ("BED", Some(&*args.bed))];
+            super::validate_distinct_paths(label, path, &inputs)?;
         }
     }
     if let (Some(output), Some(unmapped)) = (&args.output, &args.unmapped)
-        && output == unmapped
+        && super::is_same_file(output, unmapped)
     {
         return Err(CliError::Message(
             "--output and --unmapped must not be the same path".to_owned(),
@@ -230,7 +232,7 @@ fn validate_output_paths(args: &LiftoverArgs) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Per-reference interval index over whole chain target spans.
+/// Per-reference interval index over whole chain reference spans.
 ///
 /// ponytail: index whole chain spans, then inspect candidate blocks. If
 /// profiling shows candidate traversal dominates on pathological high-overlap
@@ -238,6 +240,8 @@ fn validate_output_paths(args: &LiftoverArgs) -> Result<(), CliError> {
 #[derive(Debug)]
 struct LiftoverIndex {
     chains: Vec<OwnedChain>,
+    /// The [`marks`] of each chain.
+    marks: Vec<Vec<Mark>>,
     by_reference: HashMap<Vec<u8>, Lapper<u64, usize>>,
 }
 
@@ -245,11 +249,12 @@ impl LiftoverIndex {
     /// Parses the chain file once, validating each chain and indexing its span.
     ///
     /// Chains are kept parsed in memory because every BED record may query any
-    /// of them; only the target span plus a `Vec` index goes into the interval
+    /// of them; only the reference span plus a `Vec` index goes into the interval
     /// index, so chains are never cloned.
     fn build(path: &Path) -> Result<Self, CliError> {
-        let mut reader = StreamingReader::from_path(path)?;
+        let mut reader = open_chains(path)?;
         let mut chains: Vec<OwnedChain> = Vec::new();
+        let mut chain_marks = Vec::new();
         let mut intervals: HashMap<Vec<u8>, Vec<Interval<u64, usize>>> = HashMap::new();
         let mut reference_sizes: HashMap<Vec<u8>, u32> = HashMap::new();
         let mut query_sizes: HashMap<Vec<u8>, u32> = HashMap::new();
@@ -285,6 +290,7 @@ impl LiftoverIndex {
                     stop: u64::from(chain.reference_end),
                     val: chains.len(),
                 });
+            chain_marks.push(marks(&chain));
             chains.push(chain);
         }
 
@@ -294,11 +300,12 @@ impl LiftoverIndex {
             .collect();
         Ok(LiftoverIndex {
             chains,
+            marks: chain_marks,
             by_reference,
         })
     }
 
-    /// Returns the indices of chains whose target span overlaps `[start, end)`.
+    /// Returns the indices of chains whose reference span overlaps `[start, end)`.
     ///
     /// Order follows the interval index, which sorts by span, so it never
     /// depends on `HashMap` iteration order.
@@ -315,13 +322,13 @@ fn validate_chain(chain: &OwnedChain, offset: usize) -> Result<(), CliError> {
     if chain.reference_strand != Strand::Plus {
         return Err(CliError::Chain(format_error(
             offset,
-            "liftover requires chains whose target strand is +; run `chaintools swap` to canonicalize",
+            "liftover requires chains whose reference strand is +; run `chaintools swap` to canonicalize",
         )));
     }
     if chain.reference_start > chain.reference_end {
         return Err(CliError::Chain(format_error(
             offset,
-            "chain target span is inverted",
+            "chain reference span is inverted",
         )));
     }
     if chain.query_start > chain.query_end {
@@ -333,7 +340,7 @@ fn validate_chain(chain: &OwnedChain, offset: usize) -> Result<(), CliError> {
     if chain.reference_end > chain.reference_size {
         return Err(CliError::Chain(format_error(
             offset,
-            "chain target span exceeds its sequence size",
+            "chain reference span exceeds its sequence size",
         )));
     }
     if chain.query_end > chain.query_size {
@@ -408,6 +415,28 @@ impl fmt::Display for UnmappedReason {
     }
 }
 
+/// The reference and query coordinates at which a block starts.
+type Mark = (u64, u64);
+
+/// Blocks from one mark to the next.
+const MARK_DISTANCE: usize = 64;
+
+/// Where every 64th block of a chain starts, from the first one on: with these an
+/// interval in a chain of a million blocks is found without walking through them.
+fn marks(chain: &OwnedChain) -> Vec<Mark> {
+    let mut reference = u64::from(chain.reference_start);
+    let mut query = u64::from(chain.query_start);
+    let mut marks = Vec::with_capacity(chain.blocks.len().div_ceil(MARK_DISTANCE));
+    for blocks in chain.blocks.chunks(MARK_DISTANCE) {
+        marks.push((reference, query));
+        for block in blocks {
+            reference += u64::from(block.size) + u64::from(block.gap_reference);
+            query += u64::from(block.size) + u64::from(block.gap_query);
+        }
+    }
+    marks
+}
+
 /// Maps one source interval through one chain's aligned blocks.
 ///
 /// Returns one segment per aligned block the interval overlaps, in source
@@ -416,7 +445,8 @@ impl fmt::Display for UnmappedReason {
 ///
 /// # Arguments
 ///
-/// * `chain` - Candidate chain, target side on `+`
+/// * `chain` - Candidate chain, reference side on `+`
+/// * `marks` - Its [`marks`]
 /// * `start` - Source interval start, 0-based
 /// * `end` - Source interval end, exclusive
 ///
@@ -425,15 +455,21 @@ impl fmt::Display for UnmappedReason {
 /// Returns `Ok(Vec<MappedSegment>)`, empty when no aligned block overlaps
 fn map_interval_on_chain(
     chain: &OwnedChain,
+    marks: &[Mark],
     start: u64,
     end: u64,
 ) -> Result<Vec<MappedSegment>, CliError> {
     let query_size = u64::from(chain.query_size);
     let mut segments = Vec::new();
-    let mut reference = u64::from(chain.reference_start);
-    let mut query = u64::from(chain.query_start);
+    // Blocks before the last mark that is not behind the start end before it.
+    let near = marks
+        .partition_point(|mark| mark.0 <= start)
+        .saturating_sub(1);
+    let Some(&(mut reference, mut query)) = marks.get(near) else {
+        return Ok(segments);
+    };
 
-    for block in &chain.blocks {
+    for block in &chain.blocks[near * MARK_DISTANCE..] {
         let size = u64::from(block.size);
         let reference_end = reference + size;
         if reference >= end {
@@ -503,7 +539,7 @@ fn evaluate_candidates(
         let mut mapped_spans = Vec::with_capacity(spans.len());
         let mut mapped_bases = 0u64;
         for (start, end) in spans {
-            let segments = map_interval_on_chain(chain, *start, *end)?;
+            let segments = map_interval_on_chain(chain, &index.marks[chain_index], *start, *end)?;
             mapped_bases += segments
                 .iter()
                 .map(|segment| segment.source_end - segment.source_start)
@@ -564,7 +600,7 @@ fn lift_stream<W: Write>(
     args: &LiftoverArgs,
     index: &LiftoverIndex,
     output: &mut W,
-    unmapped: &mut Option<BufWriter<File>>,
+    unmapped: Option<&mut dyn Write>,
 ) -> Result<LiftoverStats, CliError> {
     match args.bed_type {
         BedWidth::Three => lift_records::<Bed3, W>(args, index, output, unmapped),
@@ -580,13 +616,14 @@ fn lift_records<F, W>(
     args: &LiftoverArgs,
     index: &LiftoverIndex,
     output: &mut W,
-    unmapped: &mut Option<BufWriter<File>>,
+    mut unmapped: Option<&mut dyn Write>,
 ) -> Result<LiftoverStats, CliError>
 where
     F: BedFormat + Into<GenePred> + TargetFormat,
     W: Write,
 {
-    let mut reader = Reader::<F>::from_path(&args.bed).map_err(bed_error)?;
+    let (_, bed) = open_text(&args.bed, threads())?;
+    let mut reader = Reader::<F>::from_reader(bed).map_err(bed_error)?;
     let mut stats = LiftoverStats::default();
     let mut warned_about_extras = false;
 
@@ -617,7 +654,7 @@ where
             }
             Err(reason) => {
                 stats.unmapped += 1;
-                if let Some(writer) = unmapped {
+                if let Some(writer) = &mut unmapped {
                     writeln!(writer, "# {reason}")?;
                     write_record::<F, _>(&record, writer)?;
                 }
@@ -658,7 +695,12 @@ fn lift_record(
             BedWidth::Three | BedWidth::Six => {
                 lifted.push(lift_interval_record(record, chain, &mapping.spans[0])?);
             }
-            BedWidth::Twelve => match lift_block_record(record, chain, &mapping.spans)? {
+            BedWidth::Twelve => match lift_block_record(
+                record,
+                chain,
+                &index.marks[mapping.chain_index],
+                &mapping.spans,
+            )? {
                 Some(record) => lifted.push(record),
                 // The thick interval could not be placed consistently; the
                 // record is rejected rather than clamped.
@@ -744,6 +786,7 @@ fn lift_interval_record(
 fn lift_block_record(
     record: &GenePred,
     chain: &OwnedChain,
+    marks: &[Mark],
     spans: &[Vec<MappedSegment>],
 ) -> Result<Option<GenePred>, CliError> {
     let mut blocks = Vec::with_capacity(spans.len());
@@ -766,7 +809,7 @@ fn lift_block_record(
 
     let start = blocks[0].0;
     let end = blocks[blocks.len() - 1].1;
-    let (thick_start, thick_end) = match lift_thick(record, chain, start)? {
+    let (thick_start, thick_end) = match lift_thick(record, chain, marks, start)? {
         Some(thick) => thick,
         None => return Ok(None),
     };
@@ -797,6 +840,7 @@ fn lift_block_record(
 fn lift_thick(
     record: &GenePred,
     chain: &OwnedChain,
+    marks: &[Mark],
     lifted_start: u64,
 ) -> Result<Option<(u64, u64)>, CliError> {
     let thick_start = record.thick_start.unwrap_or(record.start);
@@ -810,7 +854,7 @@ fn lift_thick(
         return Ok(Some((lifted_start, lifted_start)));
     }
 
-    let segments = map_interval_on_chain(chain, thick_start, thick_end)?;
+    let segments = map_interval_on_chain(chain, marks, thick_start, thick_end)?;
     if segments.is_empty() {
         return Ok(None);
     }
@@ -866,6 +910,7 @@ fn format_error(offset: usize, message: impl Into<String>) -> ChainError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chaintools::StreamingReader;
     use clap::Parser;
     use std::io::Cursor;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -885,7 +930,7 @@ mod tests {
     /// Two blocks with a gap on both sides: chr1:100-150 and chr1:200-250.
     const CHAIN_GAP: &str =
         "chain 300 chr1 1000 + 100 250 qry1 2000 + 500 640 3\n50\t50\t40\n50\n\n";
-    /// A target-only gap: chr1:100-150 and chr1:200-250 stay contiguous on qry1.
+    /// A reference-only gap: chr1:100-150 and chr1:200-250 stay contiguous on qry1.
     const CHAIN_REF_GAP: &str =
         "chain 310 chr1 1000 + 100 250 qry1 2000 + 500 600 5\n50\t50\t0\n50\n\n";
     /// A query-only gap: chr1:100-200 is contiguous but qry1 jumps 40 bases.
@@ -949,6 +994,7 @@ mod tests {
             unmapped: Some(fixture.dir.join("unmapped.bed")),
             min_match,
             multiple,
+            compression: CompressArgs::default(),
         }
     }
 
@@ -997,7 +1043,8 @@ mod tests {
     }
 
     fn map(chain: &str, start: u64, end: u64) -> Vec<MappedSegment> {
-        map_interval_on_chain(&parse_chain(chain), start, end).expect("mapping succeeds")
+        let chain = parse_chain(chain);
+        map_interval_on_chain(&chain, &marks(&chain), start, end).expect("mapping succeeds")
     }
 
     #[test]
@@ -1099,15 +1146,15 @@ mod tests {
     }
 
     #[test]
-    fn index_rejects_a_minus_target_strand() {
+    fn index_rejects_a_minus_reference_strand() {
         let fixture = fixture(
             "chain 100 chr1 1000 - 100 200 qry1 2000 + 500 600 1\n100\n\n",
             "",
         );
         let err = LiftoverIndex::build(&fixture.chain)
-            .expect_err("minus target strand should be rejected")
+            .expect_err("minus reference strand should be rejected")
             .to_string();
-        assert!(err.contains("target strand is +"), "{err}");
+        assert!(err.contains("reference strand is +"), "{err}");
     }
 
     #[test]
@@ -1119,7 +1166,7 @@ mod tests {
         let err = LiftoverIndex::build(&fixture.chain)
             .expect_err("short block list should be rejected")
             .to_string();
-        assert!(err.contains("do not sum to the target span"), "{err}");
+        assert!(err.contains("do not sum to the reference span"), "{err}");
     }
 
     // --- Milestone 2: interval mapper --------------------------------------
@@ -1210,7 +1257,7 @@ mod tests {
     }
 
     #[test]
-    fn maps_across_a_target_only_gap() {
+    fn maps_across_a_reference_only_gap() {
         let segments = map(CHAIN_REF_GAP, 100, 250);
         assert_eq!(segments.len(), 2);
         assert_eq!((segments[0].query_start, segments[0].query_end), (500, 550));
@@ -1241,7 +1288,7 @@ mod tests {
             .iter()
             .map(|segment| segment.source_end - segment.source_start)
             .sum();
-        // The 50 unaligned target bases in the gap are not mapped.
+        // The 50 unaligned reference bases in the gap are not mapped.
         assert_eq!(mapped, 100);
     }
 
@@ -1433,7 +1480,7 @@ mod tests {
 
     // --- Milestone 4: multiple mappings -----------------------------------
 
-    /// Two chains that both place chr1:100-200 in full, on different targets.
+    /// Two chains that both place chr1:100-200 in full, on different queries.
     const CHAIN_DUPLICATES: &str = concat!(
         "chain 500 chr1 1000 + 100 200 qry1 2000 + 500 600 1\n100\n\n",
         "chain 900 chr1 1000 + 100 200 qry2 2000 + 300 400 2\n100\n\n"

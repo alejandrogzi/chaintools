@@ -1,20 +1,21 @@
 // Copyright (c) 2026 Alejandro Gonzales-Irribarren <alejandrxgzi@gmail.com>
 // Distributed under the terms of the Apache License, Version 2.0.
 
-use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Write};
-use std::path::{Path, PathBuf};
+use std::io::{BufRead, BufReader, Write};
+use std::ops::Range;
+use std::path::PathBuf;
 
 use chaintools::{Block, ChainError, OwnedChainHeader, Strand, StreamingReader};
 use clap::{Args, ValueEnum};
-#[cfg(feature = "gzip")]
-use flate2::{Compression, write::GzEncoder};
-use genepred::{Bed3, Bed6, Bed12, Extras, GenePred, Writer};
+use genepred::{Bed3, Bed6, Bed12, Extras, GenePred, Writer, WriterError};
+use rayon::prelude::ParallelSliceMut;
 
 use super::CliError;
+use super::batch::{for_chains, write_items};
+use super::output::CompressArgs;
 
-const OUTPUT_BUFFER_CAPACITY: usize = 1024 * 1024;
 const INPUT_LIST_BUFFER_CAPACITY: usize = 1024 * 1024;
 
 /// Command-line arguments for the bed subcommand.
@@ -81,12 +82,8 @@ pub struct BedArgs {
     )]
     long_format: bool,
 
-    #[arg(
-        short = 'G',
-        long = "gzip",
-        help = "Compress BED output with gzip. Requires the `gzip` feature."
-    )]
-    gzip: bool,
+    #[command(flatten)]
+    compression: CompressArgs,
 
     #[arg(
         long = "sort-by",
@@ -160,10 +157,13 @@ where
     W: Write,
     E: Write,
 {
-    validate_output_args(&args)?;
+    let encoding = args.compression.encoding(args.out_bed.as_deref())?;
     let inputs = collect_input_paths(&args)?;
     if let Some(out_bed) = &args.out_bed {
-        validate_output_path(out_bed, &inputs)?;
+        let inputs = inputs.iter().map(|path| ("chain", Some(&**path)));
+        let list = ("list", args.file.as_deref());
+        let inputs: Vec<_> = inputs.chain([list]).collect();
+        super::validate_distinct_paths("--out-bed", out_bed, &inputs)?;
     }
 
     let input_desc = if inputs.is_empty() {
@@ -184,72 +184,9 @@ where
         args.sort_by
     );
 
-    if let Some(path) = &args.out_bed {
-        let file = File::create(path)?;
-        let writer = BufWriter::with_capacity(OUTPUT_BUFFER_CAPACITY, file);
-        if args.gzip {
-            run_gzip_output(&args, stdin, &inputs, writer)?;
-        } else {
-            let mut writer = writer;
-            run_to_writer(&args, stdin, &inputs, &mut writer)?;
-            writer.flush()?;
-        }
-    } else if args.gzip {
-        run_gzip_output(&args, stdin, &inputs, stdout)?;
-    } else {
-        run_to_writer(&args, stdin, &inputs, stdout)?;
-    }
-
-    Ok(())
-}
-
-#[cfg(feature = "gzip")]
-fn run_gzip_output<R, W>(
-    args: &BedArgs,
-    stdin: &mut R,
-    inputs: &[PathBuf],
-    writer: W,
-) -> Result<(), CliError>
-where
-    R: BufRead,
-    W: Write,
-{
-    let mut writer = GzEncoder::new(writer, Compression::fast());
-    run_to_writer(args, stdin, inputs, &mut writer)?;
-    writer.try_finish()?;
-    writer.get_mut().flush()?;
-    Ok(())
-}
-
-#[cfg(not(feature = "gzip"))]
-fn run_gzip_output<R, W>(
-    _args: &BedArgs,
-    _stdin: &mut R,
-    _inputs: &[PathBuf],
-    _writer: W,
-) -> Result<(), CliError>
-where
-    R: BufRead,
-    W: Write,
-{
-    Err(CliError::Message(
-        "--gzip requires chaintools to be built with the `gzip` feature".to_owned(),
-    ))
-}
-
-#[cfg(feature = "gzip")]
-fn validate_output_args(_args: &BedArgs) -> Result<(), CliError> {
-    Ok(())
-}
-
-#[cfg(not(feature = "gzip"))]
-fn validate_output_args(args: &BedArgs) -> Result<(), CliError> {
-    if args.gzip {
-        return Err(CliError::Message(
-            "--gzip requires chaintools to be built with the `gzip` feature".to_owned(),
-        ));
-    }
-    Ok(())
+    encoding.write_to(args.out_bed.as_deref(), stdout, |mut out| {
+        run_to_writer(&args, stdin, &inputs, &mut out)
+    })
 }
 
 fn run_to_writer<R, W>(
@@ -263,35 +200,61 @@ where
     W: Write,
 {
     let mut stats = BedStats::default();
-    let mut next_generated_id = 1u64;
-
-    if args.sort_by == BedSortBy::Coordinate {
-        let mut records = Vec::new();
-        process_inputs(
-            args,
-            stdin,
-            inputs,
-            &mut next_generated_id,
-            &mut stats,
-            |record| {
-                records.push(record);
+    let sorted = args.sort_by == BedSortBy::Coordinate;
+    let mut texts: Vec<Vec<u8>> = Vec::new();
+    let mut records = Vec::new();
+    let mut names: HashMap<Vec<u8>, u32> = HashMap::new();
+    for_chains(
+        inputs,
+        stdin,
+        writer,
+        |input| log::debug!("converting {input}"),
+        |reader, out, tally: &mut BedStats| {
+            process_reader(args, reader, &mut tally.read, |record| {
+                if !sorted {
+                    return write_bed_record(args.bed_type, &record, out);
+                }
+                if tally.names.last().is_none_or(|name| name != record.chrom()) {
+                    tally.names.push(record.chrom().to_vec());
+                }
+                let from = tally.text.len();
+                write_bed_record(args.bed_type, &record, &mut tally.text)?;
+                tally.records.push(Line {
+                    chrom: tally.names.len() as u32 - 1,
+                    start: record.start(),
+                    end: record.end(),
+                    text: 0,
+                    line: from..tally.text.len(),
+                });
                 Ok(())
-            },
-        )?;
-        sort_records(&mut records);
-        for record in &records {
-            write_bed_record(args.bed_type, record, writer)?;
-        }
-    } else {
-        process_inputs(
-            args,
-            stdin,
-            inputs,
-            &mut next_generated_id,
-            &mut stats,
-            |record| write_bed_record(args.bed_type, &record, writer),
-        )?;
-    }
+            })
+        },
+        |mut tally| {
+            stats.read += tally.read;
+            let places: Vec<u32> = (tally.names.into_iter())
+                .map(|name| {
+                    let next = names.len() as u32;
+                    *names.entry(name).or_insert(next)
+                })
+                .collect();
+            for record in &mut tally.records {
+                record.chrom = places[record.chrom as usize];
+                record.text = texts.len() as u32;
+            }
+            records.append(&mut tally.records);
+            texts.push(tally.text);
+            Ok(())
+        },
+    )
+    .map_err(write_error)?;
+    sort_lines(&mut records, &texts, names);
+    write_items(
+        records.len(),
+        |n| records[n].line.len(),
+        |n, out| out.extend_from_slice(records[n].text(&texts)),
+        writer,
+    )
+    .map_err(write_error)?;
 
     let files = if inputs.is_empty() {
         1
@@ -303,64 +266,66 @@ where
         &[
             ("files", files),
             ("chains", stats.read),
-            ("written", stats.written),
+            ("written", stats.read),
         ],
     );
     Ok(())
 }
 
-fn process_inputs<R, F>(
+/// What the BED writer says when a line cannot be written. Errors of the input are of
+/// another kind.
+fn write_error(error: CliError) -> CliError {
+    match error {
+        CliError::Io(error) => CliError::Message(WriterError::Io(error).to_string()),
+        error => error,
+    }
+}
+
+fn process_reader<R, F>(
     args: &BedArgs,
-    stdin: &mut R,
-    inputs: &[PathBuf],
-    next_generated_id: &mut u64,
-    stats: &mut BedStats,
+    reader: &mut StreamingReader<R>,
+    chains: &mut u64,
     mut emit: F,
 ) -> Result<(), CliError>
 where
     R: BufRead,
     F: FnMut(GenePred) -> Result<(), CliError>,
 {
-    if inputs.is_empty() {
-        let mut reader = StreamingReader::new(stdin);
-        process_reader(args, &mut reader, next_generated_id, stats, &mut emit)?;
-    } else {
-        for input in inputs {
-            log::debug!("converting {}", input.display());
-            let mut reader = StreamingReader::from_path(input)?;
-            process_reader(args, &mut reader, next_generated_id, stats, &mut emit)?;
-        }
-    }
-    Ok(())
-}
-
-fn process_reader<R, F>(
-    args: &BedArgs,
-    reader: &mut StreamingReader<R>,
-    next_generated_id: &mut u64,
-    stats: &mut BedStats,
-    emit: &mut F,
-) -> Result<(), CliError>
-where
-    R: BufRead,
-    F: FnMut(GenePred) -> Result<(), CliError>,
-{
-    reader.set_next_generated_id(*next_generated_id);
+    let mut blocks = Vec::new();
     while let Some(header) = reader.next_header()? {
-        stats.read += 1;
-        let blocks = reader.read_blocks(header.offset)?;
+        reader.read_blocks_into(header.offset, &mut blocks)?;
         let record = chain_to_gene(args, &header, &blocks)?;
         emit(record)?;
-        stats.written += 1;
+        *chains += 1;
     }
-    *next_generated_id = reader.next_generated_id();
     Ok(())
 }
 
 #[derive(Default)]
 struct BedStats {
     read: u64,
-    written: u64,
+    // Where lines are to be sorted: their text, what they are sorted by, and the
+    // names of the chromosomes.
+    text: Vec<u8>,
+    records: Vec<Line>,
+    names: Vec<Vec<u8>>,
+}
+
+/// A line that is to be sorted.
+struct Line {
+    /// Place of the name, and in the end its rank.
+    chrom: u32,
+    start: u64,
+    end: u64,
+    /// Which text the line is in, and where.
+    text: u32,
+    line: Range<usize>,
+}
+
+impl Line {
+    fn text<'a>(&self, texts: &'a [Vec<u8>]) -> &'a [u8] {
+        &texts[self.text as usize][self.line.clone()]
+    }
 }
 
 fn chain_to_gene(
@@ -495,25 +460,25 @@ fn write_bed_record<W: Write>(
     result.map_err(|err| CliError::Message(err.to_string()))
 }
 
-fn sort_records(records: &mut [GenePred]) {
-    #[cfg(feature = "parallel")]
-    {
-        use rayon::prelude::ParallelSliceMut;
-        records.par_sort_unstable_by(compare_records);
+/// Sorts lines by chromosome, start, end and name.
+///
+/// Lines of BED3 have no name; those that are equal without it are the same text.
+fn sort_lines(lines: &mut [Line], texts: &[Vec<u8>], names: HashMap<Vec<u8>, u32>) {
+    let mut names: Vec<_> = names.into_iter().collect();
+    names.sort_unstable();
+    let mut ranks = vec![0; names.len()];
+    for (rank, (_, place)) in names.iter().enumerate() {
+        ranks[*place as usize] = rank as u32;
     }
-
-    #[cfg(not(feature = "parallel"))]
-    {
-        records.sort_unstable_by(compare_records);
+    for line in lines.iter_mut() {
+        line.chrom = ranks[line.chrom as usize];
     }
-}
-
-fn compare_records(a: &GenePred, b: &GenePred) -> Ordering {
-    a.chrom()
-        .cmp(b.chrom())
-        .then_with(|| a.start().cmp(&b.start()))
-        .then_with(|| a.end().cmp(&b.end()))
-        .then_with(|| a.name().unwrap_or(b".").cmp(b.name().unwrap_or(b".")))
+    let name = |line: &Line| line.text(texts).split(|&byte| byte == b'\t').nth(3);
+    lines.par_sort_unstable_by(|a, b| {
+        (a.chrom, a.start, a.end)
+            .cmp(&(b.chrom, b.start, b.end))
+            .then_with(|| name(a).cmp(&name(b)))
+    });
 }
 
 fn collect_input_paths(args: &BedArgs) -> Result<Vec<PathBuf>, CliError> {
@@ -551,45 +516,6 @@ fn collect_input_paths(args: &BedArgs) -> Result<Vec<PathBuf>, CliError> {
     }
 
     Ok(paths)
-}
-
-fn validate_output_path(out_bed: &Path, inputs: &[PathBuf]) -> Result<(), CliError> {
-    if inputs.is_empty() {
-        return Ok(());
-    }
-
-    let output = normalize_output_path(out_bed)?;
-    for input in inputs {
-        let normalized_input = normalize_existing_path(input)?;
-        if normalized_input == output {
-            return Err(CliError::Message(format!(
-                "--out-bed must not be the same path as input chain {}",
-                input.display()
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn normalize_existing_path(path: &Path) -> Result<PathBuf, CliError> {
-    Ok(std::fs::canonicalize(path)?)
-}
-
-fn normalize_output_path(path: &Path) -> Result<PathBuf, CliError> {
-    if path.exists() {
-        return Ok(std::fs::canonicalize(path)?);
-    }
-
-    let parent = path.parent().unwrap_or_else(|| Path::new(""));
-    let parent = if parent.as_os_str().is_empty() {
-        std::env::current_dir()?
-    } else {
-        std::fs::canonicalize(parent)?
-    };
-    let file_name = path
-        .file_name()
-        .ok_or_else(|| CliError::Message(format!("invalid --out-bed path {}", path.display())))?;
-    Ok(parent.join(file_name))
 }
 
 fn to_bed_strand(strand: Strand) -> genepred::Strand {

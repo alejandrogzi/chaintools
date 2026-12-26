@@ -13,4 +13,5 @@
 
 pub mod block;
 pub mod chain;
+pub mod cut;
 pub mod error;

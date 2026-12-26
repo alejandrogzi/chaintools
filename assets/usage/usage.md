@@ -10,8 +10,8 @@
   </span>
 
   <p align="center">
-    <a href="https://img.shields.io/badge/version-0.0.14-green" target="_blank">
-      <img alt="Version Badge" src="https://img.shields.io/badge/version-0.0.14-green">
+    <a href="https://img.shields.io/badge/version-0.0.15-green" target="_blank">
+      <img alt="Version Badge" src="https://img.shields.io/badge/version-0.0.15-green">
     </a>
     <a href="https://crates.io/crates/chaintools" target="_blank">
       <img alt="Crates.io Version" src="https://img.shields.io/crates/v/chaintools">
@@ -36,7 +36,7 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-chaintools = { version = "0.0.14", features = ["mmap", "gzip", "parallel"] }
+chaintools = { version = "0.0.15", features = ["mmap", "gzip", "zstd", "parallel"] }
 ```
 
 ### Features
@@ -46,7 +46,7 @@ chaintools = { version = "0.0.14", features = ["mmap", "gzip", "parallel"] }
 - **Parallel processing**: Multi-threaded parsing with the `rayon` feature
 - **Streaming**: Low-memory streaming parser suitable for stdin and pipes
 - **Indexing**: Random access to individual chains with the `index` feature
-- **Compression**: Built-in gzip support with the `gzip` feature
+- **Compression**: BGZF and gzip with the `gzip` feature, zstd with the `zstd` feature, both on several threads; each builds a C library (libdeflate, zstd) and needs a C compiler
 - **Feature-gated dependencies**: Minimal footprint by enabling only needed features
 
 ## Usage
@@ -68,6 +68,108 @@ chaintools coverage \
 Available features are `cds`, `exon`, `intron`, and `utr`. Use the global
 `--threads` option to control parallel work. See the
 [coverage tool guide](../tools/coverage.md) for input semantics and output.
+
+### Chains of Many Species
+
+A store holds the chains of many species against one reference as tables, in which
+a region is found without reading the rest:
+
+```bash
+chaintools convert --to table --species mm39 -c hg38.mm39.all.chain.gz -o store
+chaintools convert --to table --species galGal6 -c hg38.galGal6.all.chain.gz -o store
+
+chaintools query --store store --region chr17:7,673,535-7,673,608
+chaintools query --store store --bed exons.bed --format matrix -o exons.tsv.gz
+chaintools depth --store store --window 100 -o depth.bedGraph.gz
+
+chaintools convert --to chain --species mm39 -c store -o mm39.chain.gz
+```
+
+The last command gives the chain file back. See the guides to
+[tables](../tools/convert.md#table), [query](../tools/query.md),
+[depth](../tools/depth.md) and [sql](../tools/sql.md).
+
+In the library, with the feature `table`:
+
+```rust,no_run
+use chaintools::table::{Place, Places, Store};
+
+let store = Store::open("store".as_ref(), None)?;
+let exon = Place { name: b"chr17".to_vec(), start: 7_673_534, end: 7_673_608 };
+for (species, table) in &store.species {
+    let found = table.hits(&Places::new([&exon]), false)?;
+    if let Some(best) = found.hits.first() {
+        println!("{species}: {} bases, chain {}", best.aligned, best.id);
+    }
+}
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+With a net, the parts of the chains that it uses can be a second table, the
+[net layer](../tools/convert.md#the-net-layer), which `--layer net` asks instead of
+all chains. From it the alignments come one after the other, sorted and with their
+bases, without files in between (features `table` and `sequence`):
+
+```rust,no_run
+use chaintools::seq::align::{Genomes, KENT_MAX_GAP};
+use chaintools::seq::genome::Genome;
+use chaintools::table::{NetLayerReader, Place};
+
+let net = NetLayerReader::of_species("store".as_ref(), "mm39")?;
+let (reference, query) = (Genome::open("hg38.2bit")?, Genome::open("mm39.2bit")?);
+let genomes = Genomes { reference: &reference, query: &query };
+let place = Place { name: b"chr17".to_vec(), start: 7_668_420, end: 7_687_490 };
+for segment in net.segments(vec![place], genomes, Some(KENT_MAX_GAP)) {
+    let segment = segment?;
+    // The two rows are of the same length, with `-` in gaps.
+    println!("{} {}", segment.reference.start, segment.reference_row.len());
+}
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+`TableReader` does the same for all chains, `NetLayerReader::pieces` gives the parts
+of chains with what the net says of them, and `table::Writer::new(Layer::Net)` makes
+such a table in a program.
+
+### Compressed Files
+
+Every command that writes text compresses it as the name of the output says:
+
+| output name | format |
+|:---|:---|
+| `.gz`, `.bgz` | BGZF, which every gzip reader understands, and `bgzip` and `tabix` too |
+| `.zst` | zstd with a seek table: faster to write and to read |
+| anything else, standard output | plain text |
+
+```bash
+chaintools sort --chain in.chain.gz --out-chain sorted.chain.zst
+chaintools filter --chain in.chain --min-score 5000 --compress gzip > out.chain.gz
+```
+
+- `--compress none|gzip|zstd` overrides the name; standard output and `split`
+  need it to compress at all. `--gzip` is short for `--compress gzip`.
+- `--compress-level <N>`: 1 to 12 for gzip (default 6), 1 to 19 for zstd
+  (default 1).
+- `--threads <N>` sets how many threads work on the chains and how many
+  compress. The output does not depend on it.
+- Inputs are recognised by their first bytes, not by their names, also on
+  standard input. A damaged or cut-off file is an error.
+- If a command fails, the compressed output holds the text written so far and is
+  then cut off, so that `gzip -t` and `zstd -t` refuse it.
+
+The library offers the same: every reader opens compressed files, and
+`chaintools::io::pack` has the writer.
+
+```rust
+use chaintools::io::pack::{Format, Packer};
+use std::io::Write;
+
+let format = Format::of_name("out.chain.zst".as_ref());
+let mut out = Packer::new(std::fs::File::create("out.chain.zst")?, format, 1, 8)?;
+out.write_all(b"chain 1 chr1 10 + 0 5 chr2 10 + 0 5 1\n5\n\n")?;
+out.finish()?; // without this the file has no end, and reading it is an error
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
 
 ### Basic File Reading
 
@@ -144,24 +246,27 @@ println!("Index contains {} chains", index.len());
 Chain files use the following format:
 
 ```
-chain score tName tSize tStrand tStart tEnd qName qSize qStrand qStart qEnd id
+chain score rName rSize rStrand rStart rEnd qName qSize qStrand qStart qEnd id
 size
-[dt dq]
+[dr dq]
 size
-[dt dq]
+[dr dq]
 ...
 (blank line)
 ```
 
 Where:
 - `score`: Alignment score (signed 64-bit integer)
-- `tName`, `qName`: Target and query sequence names
-- `tSize`, `qSize`: Target and query sequence lengths
-- `tStrand`, `qStrand`: Strand orientation (+ or -)
-- `tStart`, `tEnd`, `qStart`, `qEnd`: Alignment coordinates
+- `rName`, `qName`: Reference and query sequence names
+- `rSize`, `qSize`: Reference and query sequence lengths
+- `rStrand`, `qStrand`: Strand orientation (+ or -)
+- `rStart`, `rEnd`, `qStart`, `qEnd`: Alignment coordinates
 - `id`: Chain identifier
 - `size`: Length of aligned region in bases
-- `dt`, `dq`: Optional gap sizes on the reference and query sequences
+- `dr`, `dq`: Optional gap sizes on the reference and query sequences
+
+These names are those of chaintools. The files are the same as UCSC's, whose
+description says target for the reference: `tName`, `tStart`, `dt`.
 
 In the Rust API, block gap fields are exposed as `gap_reference` and
 `gap_query`.
@@ -266,7 +371,7 @@ Random access indexing:
 
 ## License
 
-This project is licensed under the MIT License.
+This project is licensed under the Apache License, Version 2.0.
 
 ## Contributing
 
@@ -281,5 +386,5 @@ cargo test
 Run tests with all features:
 
 ```bash
-cargo test --all-features
+cargo test --features cli,gzip,zstd,bam,table,index,write
 ```

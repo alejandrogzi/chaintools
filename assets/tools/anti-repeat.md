@@ -34,16 +34,19 @@ Filters chains that are dominated by soft-masked sequence or degenerate nucleoti
 
 ```bash
 chaintools anti-repeat \
-  --reference target.2bit-or-fasta \
+  --reference reference.2bit-or-fasta \
   --query query.2bit-or-fasta \
   [--chain input.chain] \
   [--out-chain output.chain] \
-  [--gzip] \
+  [--gzip | --compress none|gzip|zstd] \
+  [--compress-level N] \
   [--min-score 5000] \
   [--no-check-score 200000]
 ```
 
 If `--chain` is omitted, input is read from standard input. If `--out-chain` is omitted, output is written to standard output.
+
+The name of the output decides about compression: `.gz` and `.bgz` are written as BGZF, `.zst` as zstd. `--compress` overrides it; see [compressed files](../usage/usage.md#compressed-files).
 
 ## Behavior
 
@@ -63,13 +66,13 @@ If `--chain` is omitted, input is read from standard input. If `--out-chain` is 
 - `.fa`
 - `.fasta`
 - `.fna`
-- gzipped FASTA variants such as `.fa.gz` and `.fasta.gz`
+- compressed FASTA variants such as `.fa.gz`, `.fasta.bgz` and `.fa.zst`
 
 Soft-masked lowercase bases from `.2bit` are preserved and used by the repeat filter.
 
 ## Differences from UCSC `chainAntiRepeat`
 
 - Uses descriptive named arguments instead of positional UCSC arguments.
-- Supports stdin/stdout and optional gzip-compressed output.
+- Supports stdin/stdout and optional BGZF or zstd output.
 - Processes chains in bounded batches and parallelizes filtering when built with the `parallel` feature, while preserving output order.
 - Preserves the observed UCSC edge behavior for zero-match and zero-length filter cases instead of normalizing them.

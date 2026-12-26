@@ -5,12 +5,12 @@ use std::fs::File;
 use std::io::{self, BufRead, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use chaintools::{OwnedChain, StreamingReader};
+use chaintools::io::pack::Format;
+use chaintools::io::writer::ChainLike;
 use clap::{Args, ValueEnum};
-#[cfg(feature = "gzip")]
-use flate2::{Compression, write::GzEncoder};
 
 use super::CliError;
+use super::output::{CompressArgs, Encoding};
 use super::sort_core::{
     OUTPUT_BUFFER_CAPACITY, SortAccumulator, SortCriterion, SortedInput, emit_sorted_chains,
     with_merged_runs, write_metadata_lines,
@@ -47,12 +47,8 @@ pub struct SortArgs {
     )]
     out_chain: Option<PathBuf>,
 
-    #[arg(
-        short = 'G',
-        long = "gzip",
-        help = "Compress sorted chain output with gzip. Requires the `gzip` feature."
-    )]
-    gzip: bool,
+    #[command(flatten)]
+    compression: CompressArgs,
 
     #[arg(
         short = 'S',
@@ -117,12 +113,13 @@ impl SortArgs {
 /// # Variants
 ///
 /// * `Score` - Sort by chain score (descending), tie-breaks by ID
-/// * `Target` - Sort by target (reference) sequence name then start position
+/// * `Reference` - Sort by reference sequence name then start position
 /// * `Query` - Sort by query sequence name then start position
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum SortBy {
     Score,
-    Target,
+    #[value(alias = "target")]
+    Reference,
     Query,
 }
 
@@ -130,7 +127,7 @@ impl std::fmt::Display for SortBy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             SortBy::Score => f.write_str("score"),
-            SortBy::Target => f.write_str("target"),
+            SortBy::Reference => f.write_str("reference"),
             SortBy::Query => f.write_str("query"),
         }
     }
@@ -183,27 +180,6 @@ impl<W: Write> Write for CountingWriter<W> {
     }
 }
 
-enum OutputWriter<'a, W: Write> {
-    Stdout(&'a mut W),
-    File(BufWriter<File>),
-}
-
-impl<W: Write> Write for OutputWriter<'_, W> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        match self {
-            OutputWriter::Stdout(writer) => writer.write(buf),
-            OutputWriter::File(writer) => writer.write(buf),
-        }
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        match self {
-            OutputWriter::Stdout(writer) => writer.flush(),
-            OutputWriter::File(writer) => writer.flush(),
-        }
-    }
-}
-
 struct IndexTracker {
     sort_by: SortCriterion,
     last_score: Option<i64>,
@@ -225,34 +201,34 @@ impl IndexTracker {
         &mut self,
         index: &mut W,
         output_position: u64,
-        chain: &OwnedChain,
+        chain: &impl ChainLike,
     ) -> Result<(), CliError> {
         match self.sort_by {
             SortCriterion::Score => {
-                if self.last_score != Some(chain.score) {
-                    self.last_score = Some(chain.score);
-                    writeln!(index, "{output_position:x}\t{}", chain.score)?;
+                if self.last_score != Some(chain.score()) {
+                    self.last_score = Some(chain.score());
+                    writeln!(index, "{output_position:x}\t{}", chain.score())?;
                 }
             }
             SortCriterion::Id => {
-                if self.last_id != Some(chain.id) {
-                    self.last_id = Some(chain.id);
-                    writeln!(index, "{output_position:x}\t{}", chain.id)?;
+                if self.last_id != Some(chain.id()) {
+                    self.last_id = Some(chain.id());
+                    writeln!(index, "{output_position:x}\t{}", chain.id())?;
                 }
             }
             SortCriterion::Reference => {
-                if self.last_name.as_deref() != Some(chain.reference_name.as_slice()) {
-                    self.last_name = Some(chain.reference_name.clone());
+                if self.last_name.as_deref() != Some(chain.reference_name()) {
+                    self.last_name = Some(chain.reference_name().to_vec());
                     write!(index, "{output_position:x}\t")?;
-                    index.write_all(&chain.reference_name)?;
+                    index.write_all(chain.reference_name())?;
                     index.write_all(b"\n")?;
                 }
             }
             SortCriterion::Query => {
-                if self.last_name.as_deref() != Some(chain.query_name.as_slice()) {
-                    self.last_name = Some(chain.query_name.clone());
+                if self.last_name.as_deref() != Some(chain.query_name()) {
+                    self.last_name = Some(chain.query_name().to_vec());
                     write!(index, "{output_position:x}\t")?;
-                    index.write_all(&chain.query_name)?;
+                    index.write_all(chain.query_name())?;
                     index.write_all(b"\n")?;
                 }
             }
@@ -284,7 +260,7 @@ impl IndexTracker {
 /// chaintools sort --chain input.chain --out-chain sorted.chain --sort-by score
 ///
 /// # Sort by reference sequence
-/// chaintools sort --chain input.chain --out-chain by_ref.chain --sort-by target
+/// chaintools sort --chain input.chain --out-chain by_ref.chain --sort-by reference
 /// ```
 pub fn run<R, W, E>(
     args: SortArgs,
@@ -297,7 +273,7 @@ where
     W: Write,
     E: Write,
 {
-    validate_output_args(&args)?;
+    let encoding = validate_common_args(&args)?;
     let max_in_memory_bytes = args.max_in_memory_bytes()?;
     let temp_dir = temp_directory(&args);
 
@@ -314,18 +290,14 @@ where
         log::info!("renaming chain ids sequentially in sorted order");
     }
 
-    let collected = if let Some(path) = &args.chain {
-        let mut reader = StreamingReader::from_path(path)?;
-        collect_sorted_input(&args, max_in_memory_bytes, &mut reader, &temp_dir)?
-    } else {
-        let mut reader = StreamingReader::new(stdin);
-        collect_sorted_input(&args, max_in_memory_bytes, &mut reader, &temp_dir)?
-    };
+    let collected = collect_sorted_input(&args, max_in_memory_bytes, stdin, &temp_dir)?;
 
     let chains = collected.chains;
     let runs_spilled = collected.runs_spilled;
     let metadata_lines = collected.metadata.len() as u64;
-    emit_output(&args, &collected.metadata, collected.sorted, stdout)?;
+    encoding.write_to(args.out_chain.as_deref(), stdout, |out| {
+        emit_output(&args, &collected.metadata, collected.sorted, out)
+    })?;
 
     super::log_summary(
         "sort",
@@ -346,29 +318,9 @@ struct CollectedInput {
     runs_spilled: u64,
 }
 
-/// Validates output arguments for sort command.
-#[cfg(feature = "gzip")]
-fn validate_output_args(args: &SortArgs) -> Result<(), CliError> {
-    validate_common_args(args)
-}
-
-#[cfg(not(feature = "gzip"))]
-/// Validates output arguments for sort command.
-///
-/// Returns an error if gzip is requested but the gzip feature is not enabled.
-fn validate_output_args(args: &SortArgs) -> Result<(), CliError> {
-    validate_common_args(args)?;
-    if args.gzip {
-        return Err(CliError::Message(
-            "--gzip requires chaintools to be built with the `gzip` feature".to_owned(),
-        ));
-    }
-    Ok(())
-}
-
 /// Validates common arguments for sort command.
 ///
-/// Checks that --out-index and --gzip are not combined, and that --out-index
+/// Checks that --out-index and compression are not combined, and that --out-index
 /// is not the same as --out-chain or --chain.
 ///
 /// # Arguments
@@ -377,27 +329,38 @@ fn validate_output_args(args: &SortArgs) -> Result<(), CliError> {
 ///
 /// # Output
 ///
-/// Returns `Ok(())` if valid or `Err(CliError)` if invalid
-fn validate_common_args(args: &SortArgs) -> Result<(), CliError> {
-    if args.gzip && args.out_index.is_some() {
-        return Err(CliError::Message(
-            "--out-index cannot be combined with --gzip because index offsets refer to uncompressed output bytes"
-                .to_owned(),
-        ));
+/// Returns how the output is to be written, or `Err(CliError)` if invalid
+fn validate_common_args(args: &SortArgs) -> Result<Encoding, CliError> {
+    let encoding = args.compression.encoding(args.out_chain.as_deref());
+    let compressed = args.compression.gzip
+        || (encoding.as_ref()).is_ok_and(|encoding| encoding.format != Format::Plain);
+    if compressed && args.out_index.is_some() {
+        let option = if args.compression.gzip {
+            "--gzip"
+        } else {
+            "compressed output"
+        };
+        return Err(CliError::Message(format!(
+            "--out-index cannot be combined with {option} because index offsets refer to uncompressed output bytes"
+        )));
     }
     if let Some(index_path) = &args.out_index {
-        if args.out_chain.as_ref() == Some(index_path) {
+        let is_index = |path: &Option<PathBuf>| {
+            path.as_ref()
+                .is_some_and(|path| super::is_same_file(index_path, path))
+        };
+        if is_index(&args.out_chain) {
             return Err(CliError::Message(
                 "--out-index must not be the same path as --out-chain".to_owned(),
             ));
         }
-        if args.chain.as_ref() == Some(index_path) {
+        if is_index(&args.chain) {
             return Err(CliError::Message(
                 "--out-index must not be the same path as --chain".to_owned(),
             ));
         }
     }
-    Ok(())
+    encoding
 }
 
 /// Determines the temporary directory for sort operations.
@@ -439,7 +402,7 @@ fn temp_directory(args: &SortArgs) -> PathBuf {
 fn collect_sorted_input<R: BufRead>(
     args: &SortArgs,
     max_in_memory_bytes: u64,
-    reader: &mut StreamingReader<R>,
+    stdin: &mut R,
     temp_dir: &Path,
 ) -> Result<CollectedInput, CliError> {
     // Sort reads a single input, so metadata lines are preserved verbatim
@@ -450,7 +413,7 @@ fn collect_sorted_input<R: BufRead>(
         temp_dir,
         false,
     );
-    accumulator.push_stream(reader)?;
+    accumulator.collect(args.chain.as_slice(), stdin)?;
     // Capture counts before `finish` consumes the accumulator.
     let chains = accumulator.chains_pushed();
     let runs_spilled = accumulator.runs_spilled();
@@ -477,73 +440,30 @@ fn collect_sorted_input<R: BufRead>(
 /// # Output
 ///
 /// Returns `Ok(())` on success or `Err(CliError)` on failure
-fn emit_output<W: Write>(
+fn emit_output(
     args: &SortArgs,
     metadata: &[Vec<u8>],
     sorted: SortedInput,
-    stdout: &mut W,
+    mut out: &mut dyn Write,
 ) -> Result<(), CliError> {
-    #[cfg(feature = "gzip")]
-    if args.gzip {
-        let writer = open_output_writer(args, stdout)?;
-        let mut encoder = GzEncoder::new(writer, Compression::fast());
-        write_metadata_lines(&mut encoder, metadata)?;
-        emit_sorted_chains(&mut encoder, sorted, args.sort_by.criterion(), args.rename)?;
-        encoder.try_finish()?;
-        encoder.get_mut().flush()?;
-        return Ok(());
-    }
+    write_metadata_lines(&mut out, metadata)?;
+    let Some(index_path) = &args.out_index else {
+        return emit_sorted_chains(&mut out, sorted, args.sort_by.criterion(), args.rename);
+    };
 
-    let writer = open_output_writer(args, stdout)?;
-    if let Some(index_path) = &args.out_index {
-        let mut counted = CountingWriter::new(writer);
-        let mut index_writer =
-            BufWriter::with_capacity(OUTPUT_BUFFER_CAPACITY, File::create(index_path)?);
-        write_metadata_lines(&mut counted, metadata)?;
-        emit_sorted_chains_with_index(
-            &mut counted,
-            &mut index_writer,
-            sorted,
-            args.sort_by,
-            args.rename,
-        )?;
-        counted.flush()?;
-        index_writer.flush()?;
-    } else {
-        let mut writer = writer;
-        write_metadata_lines(&mut writer, metadata)?;
-        emit_sorted_chains(&mut writer, sorted, args.sort_by.criterion(), args.rename)?;
-        writer.flush()?;
-    }
-
+    let mut counted = CountingWriter::new(out);
+    counted.position = metadata.iter().map(|line| line.len() as u64 + 1).sum();
+    let mut index_writer =
+        BufWriter::with_capacity(OUTPUT_BUFFER_CAPACITY, File::create(index_path)?);
+    emit_sorted_chains_with_index(
+        &mut counted,
+        &mut index_writer,
+        sorted,
+        args.sort_by,
+        args.rename,
+    )?;
+    index_writer.flush()?;
     Ok(())
-}
-
-/// Opens the output writer based on sort arguments.
-///
-/// Returns a writer that writes to either stdout or a file.
-///
-/// # Arguments
-///
-/// * `args` - Sort command arguments
-/// * `stdout` - Standard output writer
-///
-/// # Output
-///
-/// Returns `Ok(OutputWriter)` for writing sorted chains
-fn open_output_writer<'a, W: Write>(
-    args: &SortArgs,
-    stdout: &'a mut W,
-) -> Result<OutputWriter<'a, W>, CliError> {
-    if let Some(path) = &args.out_chain {
-        let file = File::create(path)?;
-        Ok(OutputWriter::File(BufWriter::with_capacity(
-            OUTPUT_BUFFER_CAPACITY,
-            file,
-        )))
-    } else {
-        Ok(OutputWriter::Stdout(stdout))
-    }
 }
 
 /// Emits sorted chains with an index file.
@@ -577,15 +497,11 @@ fn emit_sorted_chains_with_index<W: Write>(
 
     match sorted {
         SortedInput::InMemory(records) => {
-            for chain in &records {
-                tracker.before_chain(index_writer, writer.position(), chain)?;
-                if rename {
-                    chaintools::write_chain_dense_with_id(writer, chain, next_id)?;
-                    next_id += 1;
-                } else {
-                    chaintools::write_chain_dense(writer, chain)?;
-                }
-            }
+            records.places(writer.position(), rename, |place, header| {
+                tracker.before_chain(index_writer, place, header)
+            })?;
+            let sorted = SortedInput::InMemory(records);
+            emit_sorted_chains(writer, sorted, sort_by.criterion(), rename)?;
         }
         SortedInput::Runs(runs) => {
             with_merged_runs(&runs, sort_by.criterion(), |chain| {
@@ -609,7 +525,7 @@ impl SortBy {
     fn criterion(self) -> SortCriterion {
         match self {
             SortBy::Score => SortCriterion::Score,
-            SortBy::Target => SortCriterion::Reference,
+            SortBy::Reference => SortCriterion::Reference,
             SortBy::Query => SortCriterion::Query,
         }
     }
@@ -635,9 +551,9 @@ mod tests {
     const SCORE_TIE_A: &str = "chain 100 chr2 1000 + 40 80 qry2 500 + 30 70 5\n40\n\n";
     const SCORE_TIE_B: &str = "chain 100 chr1 1000 + 10 50 qry3 500 + 15 55 2\n40\n\n";
     const SCORE_TIE_C: &str = "chain 300 chr3 1000 + 0 30 qry1 500 + 0 30 9\n30\n\n";
-    const TARGET_A: &str = "chain 90 chr1 1000 + 50 90 qryB 500 + 10 50 7\n40\n\n";
-    const TARGET_B: &str = "chain 80 chr1 1000 + 10 45 qryA 500 + 20 55 4\n35\n\n";
-    const TARGET_C: &str = "chain 70 chr2 1000 + 0 20 qryC 500 + 0 20 3\n20\n\n";
+    const REFERENCE_A: &str = "chain 90 chr1 1000 + 50 90 qryB 500 + 10 50 7\n40\n\n";
+    const REFERENCE_B: &str = "chain 80 chr1 1000 + 10 45 qryA 500 + 20 55 4\n35\n\n";
+    const REFERENCE_C: &str = "chain 70 chr2 1000 + 0 20 qryC 500 + 0 20 3\n20\n\n";
 
     static NEXT_TEMP_ID: AtomicUsize = AtomicUsize::new(0);
 
@@ -735,17 +651,30 @@ mod tests {
     }
 
     #[test]
-    fn target_sort_matches_name_then_start() {
-        let input = TempChain::new(&format!("{TARGET_A}{TARGET_B}{TARGET_C}"));
+    fn reference_sort_matches_name_then_start() {
+        // Of the sequence only the name counts before the start, not its size.
+        let small = "chain 5 chr9 100 + 30 40 qry1 100 + 0 10 8\n10\n\n";
+        let large = "chain 5 chr9 200 + 10 20 qry1 100 + 0 10 9\n10\n\n";
+        // The same but for the end, which decides last.
+        let short = "chain 5 chr9 200 + 50 60 qry1 100 + 0 10 9\n10\n\n";
+        let long = "chain 5 chr9 200 + 50 70 qry1 100 + 0 20 9\n20\n\n";
+        let input = TempChain::new(&format!(
+            "{long}{short}{small}{large}{REFERENCE_A}{REFERENCE_B}{REFERENCE_C}"
+        ));
 
         let (stdout, stderr) = run_ok(
-            vec![arg("--sort-by"), arg("target"), arg("--chain"), input.arg()],
+            vec![
+                arg("--sort-by"),
+                arg("reference"),
+                arg("--chain"),
+                input.arg(),
+            ],
             b"",
         );
 
         assert_eq!(
             String::from_utf8(stdout).unwrap(),
-            format!("{TARGET_B}{TARGET_A}{TARGET_C}")
+            format!("{REFERENCE_B}{REFERENCE_A}{REFERENCE_C}{large}{small}{short}{long}")
         );
         assert_eq!(stderr, b"");
     }
@@ -788,13 +717,14 @@ mod tests {
     }
 
     #[test]
-    fn rename_follows_explicit_target_sort() {
+    fn rename_follows_explicit_reference_sort() {
         let (stdout, stderr) = run_ok(
+            // The old name of `reference`.
             vec![arg("--rename"), arg("--sort-by"), arg("target")],
             b"chain 9 chr2 10 + 0 5 qry2 10 + 0 5 50\n5\n\nchain 5 chr1 10 + 0 5 qry1 10 + 0 5 60\n5\n\n",
         );
 
-        // Sorted by target (chr1 before chr2); ids follow that order: 1, 2.
+        // Sorted by reference (chr1 before chr2); ids follow that order: 1, 2.
         assert_eq!(
             String::from_utf8(stdout).unwrap(),
             "chain 5 chr1 10 + 0 5 qry1 10 + 0 5 1\n5\n\nchain 9 chr2 10 + 0 5 qry2 10 + 0 5 2\n5\n\n"
@@ -861,14 +791,14 @@ mod tests {
     }
 
     #[test]
-    fn out_index_uses_name_groups_for_target_sort() {
-        let input = TempChain::new(&format!("{TARGET_A}{TARGET_B}{TARGET_C}"));
+    fn out_index_uses_name_groups_for_reference_sort() {
+        let input = TempChain::new(&format!("{REFERENCE_A}{REFERENCE_B}{REFERENCE_C}"));
         let index = TempPath::new("tab");
 
         let (stdout, stderr) = run_ok(
             vec![
                 arg("--sort-by"),
-                arg("target"),
+                arg("reference"),
                 arg("--chain"),
                 input.arg(),
                 arg("--out-index"),
@@ -883,7 +813,7 @@ mod tests {
         );
         assert_eq!(
             String::from_utf8(stdout).unwrap(),
-            format!("{TARGET_B}{TARGET_A}{TARGET_C}")
+            format!("{REFERENCE_B}{REFERENCE_A}{REFERENCE_C}")
         );
         assert_eq!(stderr, b"");
     }
@@ -907,6 +837,18 @@ mod tests {
             format!("{SCORE_TIE_C}{SCORE_TIE_B}{SCORE_TIE_A}")
         );
         assert_eq!(stderr, b"");
+
+        // The chains before a damaged one are written to a run, and the error is told.
+        let error = run_err(
+            vec![arg("--max-gb"), arg("0.000000001")],
+            format!("{SCORE_TIE_C}{SCORE_TIE_B}")
+                .replace("\n40\n", "\nx\n")
+                .as_bytes(),
+        );
+        assert!(
+            error.to_string().contains("contains a non-digit"),
+            "{error}"
+        );
     }
 
     #[test]

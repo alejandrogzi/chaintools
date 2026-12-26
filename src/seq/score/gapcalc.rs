@@ -57,26 +57,26 @@ bothGap 625 660 700 750 900 1100 1400 4000 8000 16000 32000 57000
 ///
 /// Small gaps (`< small_size`) are answered from a dense precomputed table;
 /// larger gaps interpolate over the "long" knots and extrapolate past the last
-/// knot with a fixed slope. Query-only, target-only, and both-sides gaps each
+/// knot with a fixed slope. Query-only, reference-only, and both-sides gaps each
 /// have their own value sets, so asymmetric tables (e.g. `rnaDna`) are honored.
 #[derive(Debug, Clone)]
 pub struct GapCalc {
     small_size: i32,
     q_small: Vec<i32>,
-    t_small: Vec<i32>,
+    r_small: Vec<i32>,
     b_small: Vec<i32>,
     long_pos: Vec<i32>,
     q_long: Vec<f64>,
-    t_long: Vec<f64>,
+    r_long: Vec<f64>,
     b_long: Vec<f64>,
     q_last_pos: i32,
-    t_last_pos: i32,
+    r_last_pos: i32,
     b_last_pos: i32,
     q_last_val: f64,
-    t_last_val: f64,
+    r_last_val: f64,
     b_last_val: f64,
     q_last_slope: f64,
-    t_last_slope: f64,
+    r_last_slope: f64,
     b_last_slope: f64,
 }
 
@@ -158,7 +158,7 @@ impl GapCalc {
         let mut small_size: Option<i32> = None;
         let mut position: Option<Vec<i32>> = None;
         let mut q_gap: Option<Vec<f64>> = None;
-        let mut t_gap: Option<Vec<f64>> = None;
+        let mut r_gap: Option<Vec<f64>> = None;
         let mut both_gap: Option<Vec<f64>> = None;
 
         for raw in spec.lines() {
@@ -174,7 +174,7 @@ impl GapCalc {
                 "smallsize" => small_size = Some(parse_one_i32(&rest, "smallSize")?),
                 "position" => position = Some(parse_i32_list(&rest, "position")?),
                 "qgap" => q_gap = Some(parse_f64_list(&rest, "qGap")?),
-                "tgap" => t_gap = Some(parse_f64_list(&rest, "tGap")?),
+                "tgap" => r_gap = Some(parse_f64_list(&rest, "tGap")?),
                 "bothgap" => both_gap = Some(parse_f64_list(&rest, "bothGap")?),
                 other => {
                     return Err(gap_error(format!(
@@ -188,7 +188,7 @@ impl GapCalc {
             small_size.ok_or_else(|| gap_error("gap specification missing smallSize"))?;
         let position = position.ok_or_else(|| gap_error("gap specification missing position"))?;
         let q_gap = q_gap.ok_or_else(|| gap_error("gap specification missing qGap"))?;
-        let t_gap = t_gap.ok_or_else(|| gap_error("gap specification missing tGap"))?;
+        let r_gap = r_gap.ok_or_else(|| gap_error("gap specification missing tGap"))?;
         let both_gap = both_gap.ok_or_else(|| gap_error("gap specification missing bothGap"))?;
 
         let n = position.len();
@@ -199,7 +199,7 @@ impl GapCalc {
                 "tableSize {declared} does not match {n} position values"
             )));
         }
-        if q_gap.len() != n || t_gap.len() != n || both_gap.len() != n {
+        if q_gap.len() != n || r_gap.len() != n || both_gap.len() != n {
             return Err(gap_error(
                 "position/qGap/tGap/bothGap must all have the same length",
             ));
@@ -211,7 +211,7 @@ impl GapCalc {
             return Err(gap_error("smallSize must be positive"));
         }
 
-        Self::build(small_size, position, q_gap, t_gap, both_gap)
+        Self::build(small_size, position, q_gap, r_gap, both_gap)
     }
 
     /// Builds the dense small table and the long extrapolation parameters.
@@ -219,17 +219,17 @@ impl GapCalc {
         small_size: i32,
         position: Vec<i32>,
         q_gap: Vec<f64>,
-        t_gap: Vec<f64>,
+        r_gap: Vec<f64>,
         both_gap: Vec<f64>,
     ) -> Result<GapCalc, ChainError> {
         let small_len = small_size as usize;
         let mut q_small = vec![0i32; small_len];
-        let mut t_small = vec![0i32; small_len];
+        let mut r_small = vec![0i32; small_len];
         let mut b_small = vec![0i32; small_len];
         for i in 1..small_size {
             let idx = i as usize;
             q_small[idx] = interpolate(i, &position, &q_gap);
-            t_small[idx] = interpolate(i, &position, &t_gap);
+            r_small[idx] = interpolate(i, &position, &r_gap);
             b_small[idx] = interpolate(i, &position, &both_gap);
         }
 
@@ -240,7 +240,7 @@ impl GapCalc {
             .ok_or_else(|| gap_error("smallSize must appear in the position list"))?;
         let long_pos: Vec<i32> = position[start..].to_vec();
         let q_long: Vec<f64> = q_gap[start..].to_vec();
-        let t_long: Vec<f64> = t_gap[start..].to_vec();
+        let r_long: Vec<f64> = r_gap[start..].to_vec();
         let b_long: Vec<f64> = both_gap[start..].to_vec();
         let m = long_pos.len();
         if m < 2 {
@@ -252,34 +252,34 @@ impl GapCalc {
         let last = m - 1;
         let span = (long_pos[last] - long_pos[last - 1]) as f64;
         let q_last_slope = (q_long[last] - q_long[last - 1]) / span;
-        let t_last_slope = (t_long[last] - t_long[last - 1]) / span;
+        let r_last_slope = (r_long[last] - r_long[last - 1]) / span;
         let b_last_slope = (b_long[last] - b_long[last - 1]) / span;
 
         Ok(GapCalc {
             small_size,
             q_small,
-            t_small,
+            r_small,
             b_small,
             q_last_pos: long_pos[last],
-            t_last_pos: long_pos[last],
+            r_last_pos: long_pos[last],
             b_last_pos: long_pos[last],
             q_last_val: q_long[last],
-            t_last_val: t_long[last],
+            r_last_val: r_long[last],
             b_last_val: b_long[last],
             q_last_slope,
-            t_last_slope,
+            r_last_slope,
             b_last_slope,
             long_pos,
             q_long,
-            t_long,
+            r_long,
             b_long,
         })
     }
 
-    /// Computes the gap cost for a query gap `dq` and target gap `dt`.
+    /// Computes the gap cost for a query gap `dq` and reference gap `dr`.
     ///
     /// This mirrors kent `gapCalcCost` exactly: negative gaps are clamped to
-    /// zero, query-only / target-only / both-sided gaps select different value
+    /// zero, query-only / reference-only / both-sided gaps select different value
     /// sets, small gaps use the dense table, and gaps past the last knot
     /// extrapolate with a fixed slope (clamped to `BIGNUM` on negative
     /// overflow). The result is integer-valued.
@@ -287,7 +287,7 @@ impl GapCalc {
     /// # Arguments
     ///
     /// * `dq` - Gap on the query side (`block.gap_query`)
-    /// * `dt` - Gap on the target/reference side (`block.gap_reference`)
+    /// * `dr` - Gap on the reference side (`block.gap_reference`)
     ///
     /// # Output
     ///
@@ -303,10 +303,10 @@ impl GapCalc {
     /// assert_eq!(gap.cost(1000, 1000), 1372);
     /// ```
     #[inline]
-    pub fn cost(&self, dq: i32, dt: i32) -> i32 {
-        let dt = dt.max(0);
+    pub fn cost(&self, dq: i32, dr: i32) -> i32 {
+        let dr = dr.max(0);
         let dq = dq.max(0);
-        if dt == 0 {
+        if dr == 0 {
             if dq < self.small_size {
                 self.q_small[dq as usize]
             } else if dq >= self.q_last_pos {
@@ -317,17 +317,17 @@ impl GapCalc {
                 interpolate(dq, &self.long_pos, &self.q_long)
             }
         } else if dq == 0 {
-            if dt < self.small_size {
-                self.t_small[dt as usize]
-            } else if dt >= self.t_last_pos {
+            if dr < self.small_size {
+                self.r_small[dr as usize]
+            } else if dr >= self.r_last_pos {
                 let cost =
-                    (self.t_last_val + self.t_last_slope * f64::from(dt - self.t_last_pos)) as i32;
+                    (self.r_last_val + self.r_last_slope * f64::from(dr - self.r_last_pos)) as i32;
                 if cost < 0 { BIGNUM } else { cost }
             } else {
-                interpolate(dt, &self.long_pos, &self.t_long)
+                interpolate(dr, &self.long_pos, &self.r_long)
             }
         } else {
-            let both = dq.wrapping_add(dt);
+            let both = dq.wrapping_add(dr);
             if both < self.small_size {
                 self.b_small[both as usize]
             } else if both >= self.b_last_pos {
@@ -432,7 +432,7 @@ mod tests {
     #[test]
     fn default_acceptance_vectors() {
         let g = GapCalc::default_costs();
-        // (dq, dt, expected) — verbatim from the spec's §1.3 acceptance table.
+        // (dq, dr, expected) — verbatim from the spec's §1.3 acceptance table.
         let cases = [
             (0, 0, 0),
             (1, 0, 325),
@@ -451,8 +451,8 @@ mod tests {
             (300000, 0, 68572),
             (150000, 150000, 68972),
         ];
-        for (dq, dt, expected) in cases {
-            assert_eq!(g.cost(dq, dt), expected, "cost({dq}, {dt})");
+        for (dq, dr, expected) in cases {
+            assert_eq!(g.cost(dq, dr), expected, "cost({dq}, {dr})");
         }
     }
 
@@ -473,7 +473,7 @@ mod tests {
         }
         let b_expected = [(2, 660), (5, 712), (110, 898)];
         for (both, expected) in b_expected {
-            // both-sided gap with dq + dt == both, both sides nonzero.
+            // both-sided gap with dq + dr == both, both sides nonzero.
             assert_eq!(g.cost(1, both - 1), expected, "bSmall[{both}]");
         }
     }
@@ -482,7 +482,7 @@ mod tests {
     fn last_slopes_are_quarter() {
         let g = GapCalc::default_costs();
         assert!((g.q_last_slope - 0.25).abs() < 1e-12);
-        assert!((g.t_last_slope - 0.25).abs() < 1e-12);
+        assert!((g.r_last_slope - 0.25).abs() < 1e-12);
         assert!((g.b_last_slope - 0.25).abs() < 1e-12);
     }
 
@@ -492,7 +492,7 @@ mod tests {
         assert_eq!(g.cost(-5, -5), 0);
         assert_eq!(g.cost(-5, 0), 0);
         assert_eq!(g.cost(0, -5), 0);
-        // dq negative -> 0, dt = 1 -> target-only branch.
+        // dq negative -> 0, dr = 1 -> reference-only branch.
         assert_eq!(g.cost(-5, 1), 325);
     }
 
@@ -508,7 +508,7 @@ mod tests {
     #[test]
     fn rna_dna_is_asymmetric() {
         let g = GapCalc::from_linear_gap("rnaDna").expect("rnaDna parses");
-        // position 1: qGap 325, tGap 200 -> query-only vs target-only differ.
+        // position 1: qGap 325, tGap 200 -> query-only vs reference-only differ.
         assert_eq!(g.cost(1, 0), 325);
         assert_eq!(g.cost(0, 1), 200);
     }

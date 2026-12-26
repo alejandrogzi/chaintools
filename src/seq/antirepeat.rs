@@ -134,9 +134,13 @@ impl AntiRepeatEngine {
         reference_names: Option<&HashSet<Vec<u8>>>,
         query_names: Option<&HashSet<Vec<u8>>>,
     ) -> Result<Self, ChainError> {
+        let (reference, query) = SequenceResolver::new_pair(
+            (reference.as_ref(), reference_names),
+            (query.as_ref(), query_names),
+        )?;
         Ok(Self {
-            reference: SequenceResolver::new_filtered(reference, reference_names)?,
-            query: SequenceResolver::new_filtered(query, query_names)?,
+            reference,
+            query,
             config,
         })
     }
@@ -194,18 +198,23 @@ impl AntiRepeatEngine {
         // sub-slices to the same span-relative kernel; the minus path reverse-
         // complements the query on the fly while walking (count_blocks_minus),
         // avoiding both the span copy and the separate reverse pass.
-        let t_chr = self.reference.chromosome(&chain.reference_name)?;
+        let r_chr = self.reference.chromosome(&chain.reference_name)?;
         let q_chr = self.query.chromosome(&chain.query_name)?;
 
-        let t_span = window(t_chr, chain.reference_start, chain.reference_end, "target")?;
+        let r_span = window(
+            r_chr,
+            chain.reference_start,
+            chain.reference_end,
+            "reference",
+        )?;
         let (counts, rep_count, total) = match chain.query_strand {
             Strand::Plus => {
                 let q_span = window(q_chr, chain.query_start, chain.query_end, "query")?;
-                count_blocks(t_span, q_span, chain)
+                count_blocks(r_span, q_span, chain)
             }
             Strand::Minus => {
                 validate_minus_window(q_chr, chain)?;
-                count_blocks_minus(t_span, q_chr, chain)
+                count_blocks_minus(r_span, q_chr, chain)
             }
         };
 
@@ -227,13 +236,13 @@ impl AntiRepeatEngine {
 /// nucleotide (`NT_VAL`; N maps to -1 and is ignored); a position counts toward
 /// repeats when either base is soft-masked or `n` (`IS_LOWER_DNA`).
 #[inline(always)]
-fn accumulate(t_byte: u8, q_byte: u8, counts: &mut [i32; 5], rep_count: &mut u64) {
+fn accumulate(r_byte: u8, q_byte: u8, counts: &mut [i32; 5], rep_count: &mut u64) {
     let q_base = NT_VAL[q_byte as usize];
-    let t_base = NT_VAL[t_byte as usize];
-    if q_base == t_base {
+    let r_base = NT_VAL[r_byte as usize];
+    if q_base == r_base {
         counts[(q_base + 1) as usize] += 1;
     }
-    if IS_LOWER_DNA[q_byte as usize] || IS_LOWER_DNA[t_byte as usize] {
+    if IS_LOWER_DNA[q_byte as usize] || IS_LOWER_DNA[r_byte as usize] {
         *rep_count += 1;
     }
 }
@@ -242,7 +251,7 @@ fn accumulate(t_byte: u8, q_byte: u8, counts: &mut [i32; 5], rep_count: &mut u64
 /// the degeneracy and repeat filters need.
 ///
 /// Returns `(counts, rep_count, total)` where `counts` holds, by nucleotide,
-/// the number of positions where target and query agree (`counts[0]` is the
+/// the number of positions where reference and query agree (`counts[0]` is the
 /// degenerate N==N bucket, `counts[1..=4]` are A/C/G/T), `rep_count` is the
 /// number of positions soft-masked on either side, and `total` is the number of
 /// aligned bases. This is the shared core of [`degeneracy_filter`] and
@@ -251,29 +260,29 @@ fn accumulate(t_byte: u8, q_byte: u8, counts: &mut [i32; 5], rep_count: &mut u64
 ///
 /// # Arguments
 ///
-/// * `target` - Target/reference sequence bytes
+/// * `reference` - Reference sequence bytes
 /// * `query` - Query sequence bytes
 /// * `chain` - The chain to evaluate
-fn count_blocks(target: &[u8], query: &[u8], chain: &OwnedChain) -> ([i32; 5], u64, u64) {
+fn count_blocks(reference: &[u8], query: &[u8], chain: &OwnedChain) -> ([i32; 5], u64, u64) {
     let mut counts = [0i32; 5];
     let mut rep_count = 0u64;
     let mut total = 0u64;
-    let mut t_cursor = chain.reference_start;
+    let mut r_cursor = chain.reference_start;
     let mut q_cursor = chain.query_start;
 
     for block in &chain.blocks {
         let size = block.size as usize;
-        let t_offset = (t_cursor - chain.reference_start) as usize;
+        let r_offset = (r_cursor - chain.reference_start) as usize;
         let q_offset = (q_cursor - chain.query_start) as usize;
-        let t_block = &target[t_offset..t_offset + size];
+        let r_block = &reference[r_offset..r_offset + size];
         let q_block = &query[q_offset..q_offset + size];
 
         for i in 0..size {
-            accumulate(t_block[i], q_block[i], &mut counts, &mut rep_count);
+            accumulate(r_block[i], q_block[i], &mut counts, &mut rep_count);
         }
 
         total += block.size as u64;
-        t_cursor += block.size + block.gap_reference;
+        r_cursor += block.size + block.gap_reference;
         q_cursor += block.size + block.gap_query;
     }
 
@@ -282,7 +291,7 @@ fn count_blocks(target: &[u8], query: &[u8], chain: &OwnedChain) -> ([i32; 5], u
 
 /// Walks a minus-strand chain, reverse-complementing the query on the fly.
 ///
-/// `t_span` is the borrowed target region `[reference_start, reference_end)`
+/// `r_span` is the borrowed reference region `[reference_start, reference_end)`
 /// (same span-relative indexing as [`count_blocks`]); `q_chr` is the full query
 /// chromosome. For a minus-strand query the old path fetched
 /// `q_chr[fetch_start .. fetch_start + q_length]` (with
@@ -291,26 +300,26 @@ fn count_blocks(target: &[u8], query: &[u8], chain: &OwnedChain) -> ([i32; 5], u
 /// downward from `query_size - 1 - q_cursor` and complementing each base — so
 /// this produces byte-identical counts with no allocation and no reverse pass.
 /// Callers must validate the query window with [`validate_minus_window`] first.
-fn count_blocks_minus(t_span: &[u8], q_chr: &[u8], chain: &OwnedChain) -> ([i32; 5], u64, u64) {
+fn count_blocks_minus(r_span: &[u8], q_chr: &[u8], chain: &OwnedChain) -> ([i32; 5], u64, u64) {
     let mut counts = [0i32; 5];
     let mut rep_count = 0u64;
     let mut total = 0u64;
-    let mut t_cursor = chain.reference_start;
+    let mut r_cursor = chain.reference_start;
     let mut q_cursor = chain.query_start;
 
     for block in &chain.blocks {
         let size = block.size as usize;
-        let t_offset = (t_cursor - chain.reference_start) as usize;
-        let t_block = &t_span[t_offset..t_offset + size];
+        let r_offset = (r_cursor - chain.reference_start) as usize;
+        let r_block = &r_span[r_offset..r_offset + size];
         let q_top = (chain.query_size - 1 - q_cursor) as usize;
 
         for i in 0..size {
             let q_byte = complement_base(q_chr[q_top - i]);
-            accumulate(t_block[i], q_byte, &mut counts, &mut rep_count);
+            accumulate(r_block[i], q_byte, &mut counts, &mut rep_count);
         }
 
         total += block.size as u64;
-        t_cursor += block.size + block.gap_reference;
+        r_cursor += block.size + block.gap_reference;
         q_cursor += block.size + block.gap_query;
     }
 
@@ -356,13 +365,13 @@ fn evaluate_repeat(rep_count: u64, total: u64, score: i64, min_score: i64) -> bo
 /// Filters chains based on nucleotide degeneracy.
 ///
 /// Checks if the chain has sufficient specific (non-degenerate) matches
-/// between target and query sequences. Chains with too many degenerate
+/// between reference and query sequences. Chains with too many degenerate
 /// matches (N nucleotides) are rejected unless their adjusted score
 /// meets the minimum threshold.
 ///
 /// # Arguments
 ///
-/// * `target` - Target/reference sequence bytes
+/// * `reference` - Reference sequence bytes
 /// * `query` - Query sequence bytes
 /// * `chain` - The chain to evaluate
 /// * `min_score` - Minimum adjusted score threshold
@@ -377,16 +386,21 @@ fn evaluate_repeat(rep_count: u64, total: u64, score: i64, min_score: i64) -> bo
 /// use chaintools::seq::antirepeat::degeneracy_filter;
 /// use chaintools::{OwnedChain, Strand, Block};
 ///
-/// let target = b"ACGT";
+/// let reference = b"ACGT";
 /// let query = b"ACGT";
 /// let chain = OwnedChain { /* ... */ };
 ///
-/// if degeneracy_filter(target, query, &chain, 5000) {
+/// if degeneracy_filter(reference, query, &chain, 5000) {
 ///     // Chain passes degeneracy check
 /// }
 /// ```
-pub fn degeneracy_filter(target: &[u8], query: &[u8], chain: &OwnedChain, min_score: i64) -> bool {
-    let (counts, _, _) = count_blocks(target, query, chain);
+pub fn degeneracy_filter(
+    reference: &[u8],
+    query: &[u8],
+    chain: &OwnedChain,
+    min_score: i64,
+) -> bool {
+    let (counts, _, _) = count_blocks(reference, query, chain);
     evaluate_degeneracy(&counts, chain.score, min_score)
 }
 
@@ -398,7 +412,7 @@ pub fn degeneracy_filter(target: &[u8], query: &[u8], chain: &OwnedChain, min_sc
 ///
 /// # Arguments
 ///
-/// * `target` - Target/reference sequence bytes
+/// * `reference` - Reference sequence bytes
 /// * `query` - Query sequence bytes
 /// * `chain` - The chain to evaluate
 /// * `min_score` - Minimum adjusted score threshold
@@ -413,16 +427,16 @@ pub fn degeneracy_filter(target: &[u8], query: &[u8], chain: &OwnedChain, min_sc
 /// use chaintools::seq::antirepeat::repeat_filter;
 /// use chaintools::{OwnedChain, Strand, Block};
 ///
-/// let target = b"ACGT";
+/// let reference = b"ACGT";
 /// let query = b"aaaa";
 /// let chain = OwnedChain { /* ... */ };
 ///
-/// if !repeat_filter(target, query, &chain, 5000) {
+/// if !repeat_filter(reference, query, &chain, 5000) {
 ///     // Chain rejected due to excessive repeats
 /// }
 /// ```
-pub fn repeat_filter(target: &[u8], query: &[u8], chain: &OwnedChain, min_score: i64) -> bool {
-    let (_, rep_count, total) = count_blocks(target, query, chain);
+pub fn repeat_filter(reference: &[u8], query: &[u8], chain: &OwnedChain, min_score: i64) -> bool {
+    let (_, rep_count, total) = count_blocks(reference, query, chain);
     evaluate_repeat(rep_count, total, chain.score, min_score)
 }
 
@@ -438,7 +452,7 @@ pub fn repeat_filter(target: &[u8], query: &[u8], chain: &OwnedChain, min_score:
 /// * `chr` - Full chromosome bytes
 /// * `start` - Window start coordinate
 /// * `end` - Window end coordinate
-/// * `label` - Label for error messages ("target"/"query")
+/// * `label` - Label for error messages ("reference"/"query")
 ///
 /// # Output
 ///
@@ -646,8 +660,8 @@ mod tests {
     }
 
     fn random_sequence(rng: &mut Rng, len: usize) -> Vec<u8> {
-        const UPPER: [u8; 5] = [b'A', b'C', b'G', b'T', b'N'];
-        const LOWER: [u8; 5] = [b'a', b'c', b'g', b't', b'n'];
+        const UPPER: [u8; 5] = *b"ACGTN";
+        const LOWER: [u8; 5] = *b"acgtn";
         (0..len)
             .map(|_| {
                 let base = (rng.below(5)) as usize;
@@ -660,11 +674,11 @@ mod tests {
             .collect()
     }
 
-    // Reproduces exactly what chain_passes did before borrowing: copy the target
+    // Reproduces exactly what chain_passes did before borrowing: copy the reference
     // and query spans out of the chromosomes, reverse-complement the query for
     // minus strand, then run the span-relative kernel.
     fn old_counts(reference: &[u8], query: &[u8], chain: &OwnedChain) -> ([i32; 5], u64, u64) {
-        let t_seq =
+        let r_seq =
             reference[chain.reference_start as usize..chain.reference_end as usize].to_vec();
         let q_seq = match chain.query_strand {
             Strand::Plus => query[chain.query_start as usize..chain.query_end as usize].to_vec(),
@@ -676,26 +690,26 @@ mod tests {
                 seq
             }
         };
-        count_blocks(&t_seq, &q_seq, chain)
+        count_blocks(&r_seq, &q_seq, chain)
     }
 
     // Mirrors the new chain_passes data flow: borrow spans, complement on the fly.
     fn new_counts(reference: &[u8], query: &[u8], chain: &OwnedChain) -> ([i32; 5], u64, u64) {
-        let t_span = &reference[chain.reference_start as usize..chain.reference_end as usize];
+        let r_span = &reference[chain.reference_start as usize..chain.reference_end as usize];
         match chain.query_strand {
             Strand::Plus => count_blocks(
-                t_span,
+                r_span,
                 &query[chain.query_start as usize..chain.query_end as usize],
                 chain,
             ),
-            Strand::Minus => count_blocks_minus(t_span, query, chain),
+            Strand::Minus => count_blocks_minus(r_span, query, chain),
         }
     }
 
     fn random_chain(rng: &mut Rng, ref_len: usize, qry_len: usize) -> Option<OwnedChain> {
         let n_blocks = 1 + rng.below(5);
         let mut blocks = Vec::new();
-        let mut span_t = 0u64;
+        let mut span_r = 0u64;
         let mut span_q = 0u64;
         for b in 0..n_blocks {
             let size = (1 + rng.below(60)) as u32;
@@ -704,7 +718,7 @@ mod tests {
             } else {
                 (0, 0)
             };
-            span_t += (size + gap_reference) as u64;
+            span_r += (size + gap_reference) as u64;
             span_q += (size + gap_query) as u64;
             blocks.push(Block {
                 size,
@@ -712,10 +726,10 @@ mod tests {
                 gap_query,
             });
         }
-        if span_t as usize >= ref_len || span_q as usize >= qry_len {
+        if span_r as usize >= ref_len || span_q as usize >= qry_len {
             return None;
         }
-        let reference_start = rng.below(ref_len as u64 - span_t) as u32;
+        let reference_start = rng.below(ref_len as u64 - span_r) as u32;
         let query_start = rng.below(qry_len as u64 - span_q) as u32;
         let strand = if rng.below(2) == 0 {
             Strand::Plus
@@ -728,7 +742,7 @@ mod tests {
             reference_size: ref_len as u32,
             reference_strand: Strand::Plus,
             reference_start,
-            reference_end: reference_start + span_t as u32,
+            reference_end: reference_start + span_r as u32,
             query_name: b"chr1".to_vec(),
             query_size: qry_len as u32,
             query_strand: strand,

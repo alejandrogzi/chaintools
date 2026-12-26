@@ -5,6 +5,162 @@ All notable changes to **chaintools** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.15] - 2026-12-26
+
+### Added
+
+- **Chains as a table** — `convert --to table` writes a chain file as a Parquet
+  file that is sorted by place, and `convert --to chain` gives the same text back.
+  With `--species` the tables of many species make a store. For 38 sets of human
+  chains (6.5 GB of text) a store takes 1.83 GB, and as `.chain.gz` they take
+  1.99 GB. The format is described in the
+  [convert guide](../tools/convert.md#table).
+- **`query`** looks up regions or the places of a BED file in all species of a
+  store at once: aligned, in a gap or without a chain, and where in the query. As
+  a table, as a matrix of places and species, as blocks, or as whole chains.
+  203,064 exons in 38 sets take 5 seconds, one takes 0.04 seconds.
+- **`depth`** counts the species that are aligned to each base of the reference,
+  or their mean in windows, as a bedGraph. 8 seconds for all of human and 38 sets,
+  with less than 1 GB of memory.
+- **`sql`** asks a store in SQL, with DuckDB built in. Only with the feature `sql`,
+  which takes several minutes to build.
+- `table` feature, with `chaintools::table` for library users: `Writer`, `Table`,
+  `Store`, `Table::hits` and `Store::depth`.
+- `table::{TableReader, NetLayerReader, AlignedSegmentIter}` for library users,
+  which give chains and alignments with bases at places of the reference without
+  files in between, `cut_chain`, and with the feature `sequence` the modules
+  `seq::genome` and `seq::align`.
+- **`convert --to paf`** — chains as PAF lines with `AS:i:`, `cg:Z:` and `ci:i:`.
+  `--left-align canonical` puts gaps where `paffy left_align --canonical` does.
+- **Options for `convert --to maf`** — `--reference-prefix`, `--query-prefix`,
+  `--max-gap`, `--score-blocks`, `--sort-reference`, and `--kent-compat`, which
+  gives the bytes of `netToAxt | axtSort | axtToMaf` for chains that are cut to a
+  net. Without them the output is the same as before.
+- **`--region` and `--bed`** for `convert --to maf` and `--to paf`, from a chain
+  file or a table.
+- **The net layer** — a second table for each species, `net_chains.parquet`, with
+  the parts of its chains that a net uses, their level, type and score in the net
+  and whether they are reciprocal best. `convert --to table --layer net` writes it
+  from what `netools subset` writes, and `--layer net` asks it in `query`, `depth`,
+  `sql` and `convert`.
+- **`--region` and `--bed` for `sql`**, and the table `places`.
+- **BGZF and zstd output, chosen by the name** — every command that writes text
+  compresses an output called `.gz` or `.bgz` as BGZF and one called `.zst` as
+  zstd. `--compress none|gzip|zstd` overrides the name and compresses standard
+  output and the files of `split`; `--compress-level <N>` sets the level.
+  `liftover` has these options now too, for `--output` and `--unmapped`. BGZF is
+  read by every gzip reader, and by `bgzip` and `tabix`. The files are the same
+  for any number of threads.
+- **Compressed input is recognised by its content** — gzip, BGZF and zstd chains,
+  BED files, annotations and FASTA files are read whatever their names are, also
+  from standard input, and BGZF and zstd on several threads. A damaged or cut-off
+  file is an error. That includes a BGZF file without the empty block that ends
+  such files, which 0.0.14 read as far as it went.
+- `zstd` feature, and for library users `io::pack` (compressing writer and
+  reader), `io::storage::open_text`,
+  `SharedBytes::from_path`, `io::writer::LineWriter`,
+  `StreamingReader::read_blocks_into`, `StreamingReader::set_offset` and
+  `ChainScorer::new_filtered`.
+
+### Changed
+
+- The package names Apache-2.0 as its licence, as the `LICENSE` file and the source files already did. `Cargo.toml` said MIT.
+- **An output called `x.gz` is compressed without `--gzip`.** Up to 0.0.14 it was
+  plain text under that name; `--compress none` still writes that.
+- `--gzip` is short for `--compress gzip` and writes BGZF at level 6 instead of
+  one gzip stream at the weakest level: files 40 % smaller, for most commands in
+  a fraction of the time.
+- **Chains are parsed, worked on and written on all threads** by `filter`,
+  `sort`, `merge --sort-by`, `swap`, `bed`, `score` and `antirepeat`, in the
+  order of the input. The uncompressed text of every command is byte-identical to
+  0.0.14, except for the two repairs of `filter` and the names in `stats` and
+  `compare`, both below. Streaming commands still hold a limited amount of text: at
+  most two pieces of the file for each thread, of about 1 MB or one chain, and fewer
+  if the chains are very long.
+- `score` loads only the 2bit sequences that its chains are on, as `antirepeat`
+  does, and both genomes are loaded on several threads.
+- `liftover` finds an interval in a long chain without walking through all of its
+  blocks, and `compare` sorts on all threads.
+- **An output of a command that failed no longer looks complete.** Compressed, it
+  holds all text that a plain output holds, and is then cut off: `gzip -t`,
+  `bgzip -t`, `pigz -t` and `zstd -t` refuse it. 0.0.14 ended the gzip stream as
+  if nothing had happened.
+- After an error in the middle of a file, `score` and `antirepeat` have written
+  all chains before it, not only whole batches of them.
+- **The `gzip` feature needs a C compiler now**, for libdeflate, and so do `zstd`
+  and `table`, for zstd. Without these features everything is still built from Rust
+  alone.
+- **`--all-features` now also builds DuckDB**, for `sql`. The guides, the Docker
+  image and the tests name the features they need instead:
+  `cli,gzip,zstd,bam,table`.
+- `convert` needs `--reference` and `--query` only for VCF, MAF, PAF and BAM.
+- `convert --to maf` works on all threads and reads from a `.2bit` file only what
+  it needs. Its output is the same.
+- **The two sides of a chain are called reference and query everywhere**, never
+  target. In `filter` the options are now `--reference-names`,
+  `--min-reference-start` and so on, and `sort` has `--sort-by reference`. The old
+  names still work.
+- **`stats` and `compare` print `reference` instead of `target`** in the names of
+  rows, columns and sections, like `reference_span_bp` and `BY REFERENCE`.
+  Programs that read these names have to be adapted. The values are the same.
+- Package and documentation versions bumped to `0.0.15`.
+
+### Fixed
+
+- `--threads` had no effect; it now sets the number of threads.
+- **An output that is one of the inputs is an error for every command.** Up to
+  0.0.14 `convert` emptied a genome that was named as output too, `antirepeat` and
+  `score` a chain file, and the commands that compared the paths did not know hard
+  links; some of them left an empty file without an error. Only `sort` may write to
+  its own input, which it has read by then.
+- `filter` keeps comment lines (`#`, `##`) in their places, as `sort`, `swap` and
+  `antirepeat` do; it dropped them.
+- `filter` writes the reference strand of the input; it wrote `+` for every chain.
+- `coverage --intervals` with an annotation from a pipe, as in `<(cat x.bed)`,
+  reported 0 bases or did not end, since the annotation is opened more than once.
+
+### Performance
+
+Medians of five runs on a 16-core desktop, which was busy with other work, for a
+chain file of 237 MB (2.0 M chains, hg38 chr1 against mm39). 0.0.15 ran with
+`--threads 8`; 0.0.14 takes all 16 where it is parallel:
+
+| command | text, 0.0.14 | text | `--gzip`, 0.0.14 | gzip (BGZF) | zstd |
+|---|---|---|---|---|---|
+| `filter` | 1.67 s | 0.27 s | 5.22 s, 95 MB | 0.43 s, 58 MB | 0.23 s, 64 MB |
+| `sort` | 2.30 s | 0.38 s | 5.52 s, 95 MB | 0.53 s, 58 MB | 0.36 s, 64 MB |
+| `merge --sort-by score` (391 MB) | 3.57 s | 0.66 s | 9.70 s, 158 MB | 0.92 s, 96 MB | 0.59 s, 106 MB |
+| `merge` (391 MB) | 0.30 s | 0.31 s | 1.39 s, 163 MB | 0.78 s, 96 MB | 0.24 s, 105 MB |
+| `swap` | 1.74 s | 0.26 s | 5.46 s, 97 MB | 0.43 s, 58 MB | 0.23 s, 64 MB |
+| `score` | 8.55 s | 1.43 s | 13.09 s, 95 MB | 1.40 s, 58 MB | 1.23 s, 64 MB |
+| `antirepeat` | 4.92 s | 1.22 s | 6.21 s, 32 MB | 1.25 s, 19 MB | 1.25 s, 20 MB |
+| `split --files 16` | 0.17 s | 0.17 s | 0.34 s, 99 MB | 0.64 s, 58 MB | 0.26 s, 64 MB |
+| `bed` | 1.55 s | 0.26 s | 4.90 s, 88 MB | 0.45 s, 54 MB | 0.26 s, 55 MB |
+| `bed --sort-by coordinate` | 3.78 s | 0.55 s | 7.11 s, 82 MB | 0.80 s, 50 MB | 0.55 s, 52 MB |
+
+The peak memory of `sort` fell from 555 to 355 MB and that of `score`, with chains
+of one reference chromosome, from 5.7 to 2.9 GB. With 8 threads that of `filter`
+and `swap` rose from 14 to 85 MB and that of `bed` from 36 to 155 MB. It does not
+grow with the number of chains: on an input 64 times as long, `filter` and `swap`
+took up to 210 MB and `bed` 280 MB. Very long chains take more, as a chain is held
+whole. Peak memory with 8 threads, and of 0.0.14 in brackets:
+
+| input | `filter`, `swap` | `bed` | `sort` | `sort --max-gb 0.5` |
+|---|---|---|---|---|
+| 60 chains of 2 million blocks | 168 MB (28) | 394 MB (89) | 982 MB (1,378) | 574 MB (485) |
+| 12 chains of 10 million blocks | 323 MB (119) | 677 MB (425) | 989 MB (1,378) | 656 MB (577) |
+
+`filter` reads the same chains from a gzip file in 0.66 s instead of 2.33 s, and
+from BGZF or zstd in 0.57 s. BGZF at level 6 is more work than the old gzip
+stream: `split --gzip`, and `merge --gzip` on a single thread, take longer than
+before, for files that are 41 % smaller. With `--compress-level 1` they take about
+as long as before for files that are 32 % smaller.
+
+### Documentation
+
+- "Compressed Files" in the usage guide; the tool pages tell how each command
+  chooses its output format.
+
 ## [0.0.14] - 2026-11-08
 
 ### Fixed
@@ -395,6 +551,7 @@ First stable release.
 - Automatic gzip (`.chain.gz`) detection and decompression (`gzip` feature).
 - Test suite, benchmark binary, CI workflows, Docker image, and rustdoc documentation.
 
+[0.0.15]: https://github.com/alejandrogzi/chaintools/releases/tag/v0.0.15
 [0.0.13]: https://github.com/alejandrogzi/chaintools/releases/tag/v0.0.13
 [0.0.12]: https://github.com/alejandrogzi/chaintools/releases/tag/v0.0.12
 [0.0.11]: https://github.com/alejandrogzi/chaintools/releases/tag/v0.0.11
