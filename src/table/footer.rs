@@ -386,34 +386,47 @@ impl<'a> Thrift<'a> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use parquet::file::metadata::ParquetMetaDataReader;
     use parquet::file::statistics::Statistics;
 
     use super::*;
     use crate::StreamingReader;
+    use crate::table::read::read_footer;
     use crate::table::{NetInfo, Part, Place, Places, SynClass, TILE_BITS, Table, Writer};
 
     /// The same as the library reads in the footer, and no group is left out that has
     /// rows of a place.
     #[test]
     fn a_footer_says_what_the_library_reads_in_it() {
-        // One chain in each tile, so many that sequences are in several groups and
-        // groups have several sequences.
+        // Of each sequence its first tile, the number of tiles, and of chains in each:
+        // so many that sequences are in several groups, that groups have several
+        // sequences, and that a tile fills more than a group.
         let long = format!("chr3_{}", "random".repeat(40));
         let sequences = [
-            ("chr1", 0, 300),
-            ("chr1_alt", 7, 2),
-            ("chr2", 100, 180),
-            (long.as_str(), 5, 131),
+            ("chr1", 0, 300, 1),
+            ("chr1_alt", 7, 2, 1),
+            ("chr2", 100, 180, 1),
+            (long.as_str(), 5, 131, 1),
+            ("chr4", 3, 1, 33_000),
+            ("chr5", 0, 6, 1),
         ];
-        let mut text = String::new();
-        for (name, first, tiles) in sequences {
+        let (mut text, mut id, mut places) = (String::new(), 0, Vec::new());
+        for (name, first, tiles, chains) in sequences {
             let size = (first + tiles) << TILE_BITS;
             for tile in first..first + tiles {
-                let (start, id) = ((tile << TILE_BITS) + tile, text.len() + 1);
-                let end = start + 40;
-                text += &format!("chain 9 {name} {size} + {start} {end} q 900 - 7 42 {id}\n");
-                text += "10\t5\t0\n25\n\n";
+                let border = tile << TILE_BITS;
+                places.push(Place {
+                    name: name.into(),
+                    start: border,
+                    end: border + 1,
+                });
+                for start in (0..chains).map(|n| border + 3 * n) {
+                    let (end, q) = (start + 3, "q 900 - 7 10");
+                    id += 1;
+                    text += &format!("chain 9 {name} {size} + {start} {end} {q} {id}\n3\n\n");
+                }
             }
         }
         for layer in [Layer::Chains, Layer::Net] {
@@ -437,23 +450,28 @@ mod tests {
             let name = format!("chaintools-footer-{}-{layer}.parquet", std::process::id());
             let path = std::env::temp_dir().join(name);
             writer.finish(&path).unwrap();
-            let bytes = std::fs::read(&path).unwrap();
             let table = Table::open(&path).unwrap();
             std::fs::remove_file(&path).unwrap();
             table.verify().unwrap();
 
-            let end = bytes.len() - 8;
-            let length = u32::from_le_bytes(bytes[end..end + 4].try_into().unwrap());
-            let start = end - length as usize;
-            let footer = Footer::read(&bytes[start..end], start as u64).unwrap();
-            assert!(Footer::read(&bytes[start..end], start as u64 - 1).is_none());
-            let library = ParquetMetaDataReader::decode_metadata(&bytes[start..end]).unwrap();
+            // The end of the file is read once, or again for a longer footer.
+            let length = table.file().metadata().unwrap().len();
+            let (bytes, end) = read_footer(table.file(), length, length).unwrap();
+            let size = bytes.len() as u64;
+            assert_eq!(end + size + 8, length);
+            for at_once in [8, 9, size, size + 7, size + 8, size + 9, 2 * length] {
+                let again = read_footer(table.file(), length, at_once).unwrap();
+                assert!(again == (bytes.clone(), end), "{at_once} bytes at once");
+            }
+
+            let footer = Footer::read(&bytes, end).unwrap();
+            assert!(Footer::read(&bytes, end - 1).is_none());
+            let library = ParquetMetaDataReader::decode_metadata(&bytes).unwrap();
             let file = library.file_metadata();
-            assert_eq!(footer.rows, 613);
-            assert_eq!(footer.rows as i64, file.num_rows());
+            assert_eq!((footer.rows as i64, file.num_rows()), (id, id));
             assert_eq!(footer.columns, file.schema_descr().num_columns());
-            assert_eq!(footer.groups.len(), library.num_row_groups());
-            assert!(footer.groups.len() == 5, "{}", footer.groups.len());
+            let groups = library.num_row_groups();
+            assert_eq!((footer.groups.len(), groups), (7, 7));
             for pair in file.key_value_metadata().unwrap() {
                 assert_eq!(footer.value(&pair.key), pair.value.as_deref());
             }
@@ -483,35 +501,29 @@ mod tests {
                     compared += 1;
                 }
             }
-            assert_eq!(compared, 3 * 5);
+            assert_eq!(compared, 3 * groups);
 
-            // Each row by its sequence and tile, and how many groups are asked for it.
-            let (mut rows, mut asked) = (0, 0);
-            for (name, first, tiles) in sequences {
-                for tile in first..first + tiles {
-                    let place = [Place {
-                        name: name.into(),
-                        start: tile << TILE_BITS,
-                        end: (tile << TILE_BITS) + 1,
-                    }];
-                    let places = Places::new(&place);
-                    for group in table.groups() {
-                        let names = group.text(Column::RName, &group.all()).unwrap();
-                        let these = group.tiles(&group.all()).unwrap();
-                        let mut both = names.iter().zip(these);
-                        let there =
-                            both.any(|(n, t)| (n.data(), t) == (name.as_bytes(), tile as i32));
-                        let may_be = places.may_be_in(&group);
-                        assert_eq!(may_be, group.may_have(name.as_bytes(), &(tile..tile + 1)));
-                        assert!(may_be || !there, "{name}, tile {tile}");
-                        rows += u32::from(there);
-                        asked += u32::from(may_be);
-                    }
+            // The tiles with rows in each group, and how many are looked for there.
+            let (mut there, mut asked) = (0, 0);
+            for group in table.groups() {
+                let names = group.text(Column::RName, &group.all()).unwrap();
+                let tiles = group.tiles(&group.all()).unwrap();
+                let rows = names.iter().zip(tiles);
+                let rows: HashSet<_> = rows.map(|(name, tile)| (name.data(), tile)).collect();
+                for place in &places {
+                    let tile = place.start >> TILE_BITS;
+                    let may_be = Places::new([place]).may_be_in(&group);
+                    assert_eq!(may_be, group.may_have(&place.name, &(tile..tile + 1)));
+                    let is_there = rows.contains(&(place.name.as_slice(), tile as i32));
+                    assert!(may_be || !is_there, "{place:?}");
+                    there += u32::from(is_there);
+                    asked += u32::from(may_be);
                 }
             }
-            // Nothing tells which of its two groups has a tile of chr2, since both have
-            // other sequences too. The two others are tiles at the border of a group.
-            assert_eq!((rows, asked), (613, 613 + 180 + 2));
+            // chr4 is in three groups. chr2 and chr3 are in two each, which have other
+            // sequences too, so that nothing tells which of them has a tile. The one more
+            // is the last tile of a group with only chr1: the next can begin with it.
+            assert_eq!((there, asked), (620 + 2, 622 + 180 + 131 + 1));
         }
     }
 }

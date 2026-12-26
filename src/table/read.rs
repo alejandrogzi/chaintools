@@ -221,7 +221,7 @@ impl Table {
     /// The table in a file that is at `path`.
     pub(super) fn of_file(path: &Path, file: File) -> Result<Self, ChainError> {
         let stamp = stamp(&file).map_err(|error| table_error(path, error))?;
-        let (footer, end) = read_footer(&file, stamp.0).map_err(at(path))?;
+        let (footer, end) = read_footer(&file, stamp.0, AT_ONCE).map_err(at(path))?;
         let Some((mut footer, layer, sums)) = known(&footer, end) else {
             return Err(what_is_wrong(path, &footer));
         };
@@ -1003,16 +1003,19 @@ impl<'a> Group<'a> {
 /// What a Parquet file begins and ends with.
 const MAGIC: &[u8; 4] = b"PAR1";
 
-/// The footer of a file of this length, and where it begins.
-fn read_footer(file: &File, length: u64) -> parquet::errors::Result<(Bytes, u64)> {
-    // Longer than most, so that it is read at once.
-    const USUAL: u64 = 1 << 19;
+/// So much of the end of a file is read at once. Most footers are shorter.
+const AT_ONCE: u64 = 1 << 19;
+
+/// The footer of a file of this length, and where it begins. It is read a second time
+/// if it is longer than the last `at_once` bytes.
+pub(super) fn read_footer(
+    file: &File,
+    length: u64,
+    at_once: u64,
+) -> parquet::errors::Result<(Bytes, u64)> {
     let wrong = |reason: &str| ParquetError::General(reason.to_owned());
-    let last = bytes_at(
-        file,
-        length.saturating_sub(USUAL),
-        length.min(USUAL) as usize,
-    )?;
+    let last = length.min(at_once);
+    let last = bytes_at(file, length - last, last as usize)?;
     let Some((before, end)) = last.split_last_chunk::<8>() else {
         return Err(wrong("it is too short for a Parquet file"));
     };
