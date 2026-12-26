@@ -28,7 +28,7 @@
 
 # chaintools swap
 
-Swaps the target and query sides of every chain, so the same alignment is described in the opposite direction.
+Swaps the reference and query sides of every chain, so the same alignment is described in the opposite direction.
 
 ## Usage
 
@@ -50,7 +50,7 @@ cat input.chain | chaintools swap > swapped.chain
 
 ## Behavior
 
-- The old query becomes the new target, always on `+`; the old target becomes the new query and keeps the original query strand.
+- The old query becomes the new reference, always on `+`; the old reference becomes the new query and keeps the original query strand.
 - For a `+` query, block order is preserved and each block's `dt`/`dq` are exchanged.
 - For a `-` query, both new header intervals are derived from the chromosome sizes and block order is reversed. Because gaps sit *between* blocks, the gap following a reversed block is the one recorded on its successor in the reversed list.
 - Score and chain ID are preserved.
@@ -62,8 +62,8 @@ cat input.chain | chaintools swap > swapped.chain
 
 A chain is rejected, rather than silently mistranslated, when:
 
-- its target strand is not `+`;
-- its block sizes and inner gaps do not sum to the target span;
+- its reference strand is not `+`;
+- its block sizes and inner gaps do not sum to the reference span;
 - its block sizes and inner gaps do not sum to the query span;
 - a header coordinate exceeds its declared sequence size.
 

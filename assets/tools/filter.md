@@ -55,10 +55,13 @@ Matching chains are written to standard output in UCSC chain format.
 
 ## Filters
 
+Before 0.0.16 the options for the reference said `target`, like `--target-names`.
+These names still work.
+
 - `--query-names <NAMES>`
 - `--exclude-query-names <NAMES>`
-- `--target-names <NAMES>`
-- `--exclude-target-names <NAMES>`
+- `--reference-names <NAMES>`
+- `--exclude-reference-names <NAMES>`
 - `--chain-id <ID>`
 - `--min-score <SCORE>`
 - `--max-score <SCORE>`
@@ -66,24 +69,24 @@ Matching chains are written to standard output in UCSC chain format.
 - `--max-query-start <POSITION>`
 - `--min-query-end <POSITION>`
 - `--max-query-end <POSITION>`
-- `--min-target-start <POSITION>`
-- `--max-target-start <POSITION>`
-- `--min-target-end <POSITION>`
-- `--max-target-end <POSITION>`
+- `--min-reference-start <POSITION>`
+- `--max-reference-start <POSITION>`
+- `--min-reference-end <POSITION>`
+- `--max-reference-end <POSITION>`
 - `--query-overlap-start <POSITION>`
 - `--query-overlap-end <POSITION>`
-- `--target-overlap-start <POSITION>`
-- `--target-overlap-end <POSITION>`
+- `--reference-overlap-start <POSITION>`
+- `--reference-overlap-end <POSITION>`
 - `--query-strand <STRAND>`
 - `--min-gapless-block <BASES>`
 - `--min-query-gap <BASES>`
-- `--min-target-gap <BASES>`
+- `--min-reference-gap <BASES>`
 - `--max-query-gap <BASES>`
-- `--max-target-gap <BASES>`
+- `--max-reference-gap <BASES>`
 - `--min-query-span <BASES>`
 - `--max-query-span <BASES>`
-- `--min-target-span <BASES>`
-- `--max-target-span <BASES>`
+- `--min-reference-span <BASES>`
+- `--max-reference-span <BASES>`
 - `--exclude-random`
 - `--exclude-haplotype`
 
@@ -101,7 +104,7 @@ Matching chains are written to standard output in UCSC chain format.
   such as `-2147483647`.
 - Comment lines (`#`, `##`) are kept, also those next to dropped chains.
   `chainFilter` drops them.
-- The target strand is written as in the input. `chainFilter` always writes `+`.
+- The reference strand is written as in the input. `chainFilter` always writes `+`.
 - `--chain-id` accepts only positive identifiers.
 - Score filter thresholds are non-negative, but parsed chain scores may be
   negative. Negative scores pass `--max-score` thresholds and fail positive

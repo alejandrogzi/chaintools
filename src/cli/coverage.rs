@@ -520,7 +520,7 @@ fn validate_chain(chain: &Chain) -> Result<(), CliError> {
     if chain.reference_strand != Strand::Plus {
         return Err(chain_error(
             chain,
-            "chain target strand must be + for canonical chain coordinates",
+            "chain reference strand must be + for canonical chain coordinates",
         ));
     }
     if chain.reference_start >= chain.reference_end || chain.query_start >= chain.query_end {
@@ -859,7 +859,7 @@ mod tests {
         let intervals = TempPath::with_contents("bed", b"chr1\t0\t10\n");
         let chains = "chain 1 chr1 100 - 0 10 q 100 + 0 10 9\n10\n\n";
         let err = run_stdin(&intervals, BedSide::Reference, Feature::Exon, chains)
-            .expect_err("minus target strand is invalid");
-        assert!(err.to_string().contains("chain target strand must be +"));
+            .expect_err("minus reference strand is invalid");
+        assert!(err.to_string().contains("chain reference strand must be +"));
     }
 }

@@ -12,7 +12,7 @@ use rayon::prelude::ParallelSliceMut;
 
 use super::CliError;
 use super::output::open_chains;
-use super::stats::{self, ChainStats, TargetStats};
+use super::stats::{self, ChainStats, ReferenceStats};
 
 // ponytail: in-memory ceiling, configurable via --memory-ceiling; add per-key external sort if real inputs exceed it.
 const DEFAULT_MEMORY_CEILING_GIB: u64 = 16;
@@ -26,14 +26,17 @@ pub struct CompareArgs {
     #[arg(short = 'b', long = "chain-b", value_name = "PATH")]
     chain_b: PathBuf,
 
-    #[arg(long, help = "Add per-target agreement, fragmentation, and top chains")]
+    #[arg(
+        long,
+        help = "Add per-reference agreement, fragmentation, and top chains"
+    )]
     by_sequence: bool,
 
     #[arg(
         long,
         value_name = "N",
         default_value_t = 3,
-        help = "Top scored chains to show per target with --by-sequence"
+        help = "Top scored chains to show per reference sequence with --by-sequence"
     )]
     top: usize,
 
@@ -49,7 +52,7 @@ pub struct CompareArgs {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct MappingKey {
-    target: u32,
+    reference: u32,
     query: u32,
     strand: u8,
     diagonal: i64,
@@ -64,15 +67,15 @@ struct Segment {
 
 #[derive(Default)]
 struct NameInterner {
-    target_ids: HashMap<Vec<u8>, u32>,
+    reference_ids: HashMap<Vec<u8>, u32>,
     query_ids: HashMap<Vec<u8>, u32>,
-    target_names: Vec<Vec<u8>>,
+    reference_names: Vec<Vec<u8>>,
     query_names: Vec<Vec<u8>>,
 }
 
 impl NameInterner {
-    fn target(&mut self, name: &[u8]) -> Result<u32, CliError> {
-        intern_name(&mut self.target_ids, &mut self.target_names, name)
+    fn reference(&mut self, name: &[u8]) -> Result<u32, CliError> {
+        intern_name(&mut self.reference_ids, &mut self.reference_names, name)
     }
 
     fn query(&mut self, name: &[u8]) -> Result<u32, CliError> {
@@ -82,14 +85,14 @@ impl NameInterner {
 
 #[derive(Debug, Default, Clone, Copy)]
 struct CoverageStats {
-    target_covered_bp: u64,
+    reference_covered_bp: u64,
     query_covered_bp: u64,
-    target_multi_bp: u64,
+    reference_multi_bp: u64,
     query_multi_bp: u64,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
-struct TargetAgreement {
+struct ReferenceAgreement {
     a_pair_bp: u64,
     b_pair_bp: u64,
     shared_pair_bp: u64,
@@ -100,7 +103,7 @@ struct MappingAgreement {
     a_pair_bp: u64,
     b_pair_bp: u64,
     shared_pair_bp: u64,
-    targets: Vec<TargetAgreement>,
+    references: Vec<ReferenceAgreement>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -139,7 +142,7 @@ where
     let mut names = NameInterner::default();
     let mappings_a = canonicalize_path(&args.chain_a, stats_a.blocks, &mut names)?;
     let mappings_b = canonicalize_path(&args.chain_b, stats_b.blocks, &mut names)?;
-    let agreement = mapping_agreement(&mappings_a, &mappings_b, names.target_names.len());
+    let agreement = mapping_agreement(&mappings_a, &mappings_b, names.reference_names.len());
     let coverage_a = coverage(&mappings_a)?;
     let coverage_b = coverage(&mappings_b)?;
 
@@ -173,7 +176,7 @@ fn analyze_path(path: &Path) -> Result<ChainStats, CliError> {
 }
 
 fn ensure_compatible(a: &ChainStats, b: &ChainStats) -> Result<(), CliError> {
-    check_sizes("target", &a.target_sizes, &b.target_sizes)?;
+    check_sizes("reference", &a.reference_sizes, &b.reference_sizes)?;
     check_sizes("query", &a.query_sizes, &b.query_sizes)
 }
 
@@ -228,11 +231,7 @@ fn canonicalize_path(
     expected_blocks: u64,
     names: &mut NameInterner,
 ) -> Result<Vec<Segment>, CliError> {
-    canonicalize(
-        &mut open_chains(path)?,
-        expected_blocks,
-        names,
-    )
+    canonicalize(&mut open_chains(path)?, expected_blocks, names)
 }
 
 fn canonicalize<R: BufRead>(
@@ -252,26 +251,26 @@ fn canonicalize<R: BufRead>(
         let blocks = reader.read_blocks(offset)?;
         let chain = header.into_chain(blocks);
         stats::validate_chain(&chain, offset)?;
-        let target = names.target(&chain.reference_name)?;
+        let reference = names.reference(&chain.reference_name)?;
         let query = names.query(&chain.query_name)?;
         let strand = match chain.query_strand {
             Strand::Plus => 0,
             Strand::Minus => 1,
         };
-        let mut target_position = u64::from(chain.reference_start);
+        let mut reference_position = u64::from(chain.reference_start);
         let mut query_position = u64::from(chain.query_start);
         let last = chain.blocks.len().saturating_sub(1);
 
         for (index, block) in chain.blocks.iter().enumerate() {
             let size = u64::from(block.size);
-            let target_end = target_position.checked_add(size).ok_or_else(|| {
-                CliError::Message("target block coordinate overflows u64".to_owned())
+            let reference_end = reference_position.checked_add(size).ok_or_else(|| {
+                CliError::Message("reference block coordinate overflows u64".to_owned())
             })?;
             let query_end = query_position.checked_add(size).ok_or_else(|| {
                 CliError::Message("query block coordinate overflows u64".to_owned())
             })?;
             let diagonal = match chain.query_strand {
-                Strand::Plus => query_position as i64 - target_position as i64,
+                Strand::Plus => query_position as i64 - reference_position as i64,
                 Strand::Minus => {
                     let query_forward_end = u64::from(chain.query_size)
                         .checked_sub(query_position)
@@ -280,27 +279,28 @@ fn canonicalize<R: BufRead>(
                                 "query block coordinate exceeds its sequence size".to_owned(),
                             )
                         })?;
-                    i64::try_from(target_position + query_forward_end).map_err(|_| {
+                    i64::try_from(reference_position + query_forward_end).map_err(|_| {
                         CliError::Message("minus-strand mapping diagonal overflows i64".to_owned())
                     })?
                 }
             };
             segments.push(Segment {
                 key: MappingKey {
-                    target,
+                    reference,
                     query,
                     strand,
                     diagonal,
                 },
-                start: u32::try_from(target_position)
-                    .map_err(|_| CliError::Message("target block start exceeds u32".to_owned()))?,
-                end: u32::try_from(target_end)
-                    .map_err(|_| CliError::Message("target block end exceeds u32".to_owned()))?,
+                start: u32::try_from(reference_position).map_err(|_| {
+                    CliError::Message("reference block start exceeds u32".to_owned())
+                })?,
+                end: u32::try_from(reference_end)
+                    .map_err(|_| CliError::Message("reference block end exceeds u32".to_owned()))?,
             });
-            target_position = target_end;
+            reference_position = reference_end;
             query_position = query_end;
             if index < last {
-                target_position += u64::from(block.gap_reference);
+                reference_position += u64::from(block.gap_reference);
                 query_position += u64::from(block.gap_query);
             }
         }
@@ -324,20 +324,20 @@ fn canonicalize<R: BufRead>(
     Ok(segments)
 }
 
-fn mapping_agreement(a: &[Segment], b: &[Segment], target_count: usize) -> MappingAgreement {
+fn mapping_agreement(a: &[Segment], b: &[Segment], reference_count: usize) -> MappingAgreement {
     let mut result = MappingAgreement {
-        targets: vec![TargetAgreement::default(); target_count],
+        references: vec![ReferenceAgreement::default(); reference_count],
         ..MappingAgreement::default()
     };
     for segment in a {
         let length = u64::from(segment.end - segment.start);
         result.a_pair_bp += length;
-        result.targets[segment.key.target as usize].a_pair_bp += length;
+        result.references[segment.key.reference as usize].a_pair_bp += length;
     }
     for segment in b {
         let length = u64::from(segment.end - segment.start);
         result.b_pair_bp += length;
-        result.targets[segment.key.target as usize].b_pair_bp += length;
+        result.references[segment.key.reference as usize].b_pair_bp += length;
     }
 
     let (mut i, mut j) = (0usize, 0usize);
@@ -350,7 +350,7 @@ fn mapping_agreement(a: &[Segment], b: &[Segment], target_count: usize) -> Mappi
             Ordering::Equal => {
                 let shared = u64::from(a[i].end.min(b[j].end) - a[i].start.max(b[j].start));
                 result.shared_pair_bp += shared;
-                result.targets[a[i].key.target as usize].shared_pair_bp += shared;
+                result.references[a[i].key.reference as usize].shared_pair_bp += shared;
                 match a[i].end.cmp(&b[j].end) {
                     Ordering::Less => i += 1,
                     Ordering::Greater => j += 1,
@@ -366,12 +366,12 @@ fn mapping_agreement(a: &[Segment], b: &[Segment], target_count: usize) -> Mappi
 }
 
 fn coverage(segments: &[Segment]) -> Result<CoverageStats, CliError> {
-    let (target_covered_bp, target_multi_bp) = projected_coverage(segments, false)?;
+    let (reference_covered_bp, reference_multi_bp) = projected_coverage(segments, false)?;
     let (query_covered_bp, query_multi_bp) = projected_coverage(segments, true)?;
     Ok(CoverageStats {
-        target_covered_bp,
+        reference_covered_bp,
         query_covered_bp,
-        target_multi_bp,
+        reference_multi_bp,
         query_multi_bp,
     })
 }
@@ -390,7 +390,7 @@ fn projected_coverage(segments: &[Segment], query_side: bool) -> Result<(u64, u6
             let (start, end) = query_interval(*segment)?;
             (segment.key.query, start, end)
         } else {
-            (segment.key.target, segment.start, segment.end)
+            (segment.key.reference, segment.start, segment.end)
         };
         events.push(Event {
             sequence,
@@ -531,8 +531,8 @@ fn write_comparison<W: Write>(
     writeln!(writer, "metric\tA\tB")?;
     writeln!(
         writer,
-        "unique_target_covered_bp\t{}\t{}",
-        coverage_a.target_covered_bp, coverage_b.target_covered_bp
+        "unique_reference_covered_bp\t{}\t{}",
+        coverage_a.reference_covered_bp, coverage_b.reference_covered_bp
     )?;
     writeln!(
         writer,
@@ -541,8 +541,8 @@ fn write_comparison<W: Write>(
     )?;
     writeln!(
         writer,
-        "target_bp_mapped_more_than_once\t{}\t{}",
-        coverage_a.target_multi_bp, coverage_b.target_multi_bp
+        "reference_bp_mapped_more_than_once\t{}\t{}",
+        coverage_a.reference_multi_bp, coverage_b.reference_multi_bp
     )?;
     writeln!(
         writer,
@@ -576,36 +576,41 @@ fn write_comparison<W: Write>(
     )?;
     writeln!(
         writer,
-        "median_target_top1_share\t{}\t{}",
-        percent(a.median_target_top1_share),
-        percent(b.median_target_top1_share)
+        "median_reference_top1_share\t{}\t{}",
+        percent(a.median_reference_top1_share),
+        percent(b.median_reference_top1_share)
     )?;
     writeln!(
         writer,
-        "median_target_top3_share\t{}\t{}",
-        percent(a.median_target_top3_share),
-        percent(b.median_target_top3_share)
+        "median_reference_top3_share\t{}\t{}",
+        percent(a.median_reference_top3_share),
+        percent(b.median_reference_top3_share)
     )?;
     writeln!(
         writer,
-        "median_target_chains_to_90pct\t{:.1}\t{:.1}",
-        a.median_target_chains_90, b.median_target_chains_90
+        "median_reference_chains_to_90pct\t{:.1}\t{:.1}",
+        a.median_reference_chains_90, b.median_reference_chains_90
     )?;
     writeln!(
         writer,
-        "max_target_chains_to_90pct\t{}\t{}",
-        a.max_target_chains_90, b.max_target_chains_90
+        "max_reference_chains_to_90pct\t{}\t{}",
+        a.max_reference_chains_90, b.max_reference_chains_90
     )?;
 
     writeln!(writer, "\nGAPS")?;
     writeln!(writer, "metric\tA\tB\tabsolute_delta\tpercent_delta")?;
-    write_delta_row(writer, "target_gap_bp", a.target_gap_bp, b.target_gap_bp)?;
+    write_delta_row(
+        writer,
+        "reference_gap_bp",
+        a.reference_gap_bp,
+        b.reference_gap_bp,
+    )?;
     write_delta_row(writer, "query_gap_bp", a.query_gap_bp, b.query_gap_bp)?;
     write_delta_row(
         writer,
-        "target_only_gap_events",
-        a.target_only_gap_events,
-        b.target_only_gap_events,
+        "reference_only_gap_events",
+        a.reference_only_gap_events,
+        b.reference_only_gap_events,
     )?;
     write_delta_row(
         writer,
@@ -621,9 +626,9 @@ fn write_comparison<W: Write>(
     )?;
     write_delta_row(
         writer,
-        "largest_target_gap",
-        a.largest_target_gap,
-        b.largest_target_gap,
+        "largest_reference_gap",
+        a.largest_reference_gap,
+        b.largest_reference_gap,
     )?;
     write_delta_row(
         writer,
@@ -700,12 +705,12 @@ fn write_interpretation<W: Write>(
     if broader_without_more_ambiguity(coverage_b, coverage_a) {
         writeln!(
             writer,
-            "B has broader target/query coverage without more multi-mapped target/query bp."
+            "B has broader reference/query coverage without more multi-mapped reference/query bp."
         )?;
     } else if broader_without_more_ambiguity(coverage_a, coverage_b) {
         writeln!(
             writer,
-            "A has broader target/query coverage without more multi-mapped target/query bp."
+            "A has broader reference/query coverage without more multi-mapped reference/query bp."
         )?;
     }
     Ok(())
@@ -713,16 +718,16 @@ fn write_interpretation<W: Write>(
 
 fn more_fragmented(candidate: &ChainStats, other: &ChainStats) -> bool {
     candidate.chain_aligned_n50 < other.chain_aligned_n50
-        && candidate.median_target_top1_share < other.median_target_top1_share
-        && candidate.median_target_chains_90 > other.median_target_chains_90
+        && candidate.median_reference_top1_share < other.median_reference_top1_share
+        && candidate.median_reference_chains_90 > other.median_reference_chains_90
 }
 
 fn broader_without_more_ambiguity(candidate: CoverageStats, other: CoverageStats) -> bool {
-    candidate.target_covered_bp >= other.target_covered_bp
+    candidate.reference_covered_bp >= other.reference_covered_bp
         && candidate.query_covered_bp >= other.query_covered_bp
-        && (candidate.target_covered_bp > other.target_covered_bp
+        && (candidate.reference_covered_bp > other.reference_covered_bp
             || candidate.query_covered_bp > other.query_covered_bp)
-        && candidate.target_multi_bp <= other.target_multi_bp
+        && candidate.reference_multi_bp <= other.reference_multi_bp
         && candidate.query_multi_bp <= other.query_multi_bp
 }
 
@@ -734,40 +739,40 @@ fn write_by_sequence<W: Write>(
     names: &NameInterner,
     top: usize,
 ) -> Result<(), CliError> {
-    let target_names = a
-        .targets
+    let reference_names = a
+        .references
         .keys()
-        .chain(b.targets.keys())
+        .chain(b.references.keys())
         .cloned()
         .collect::<BTreeSet<_>>();
-    writeln!(writer, "\nBY TARGET")?;
+    writeln!(writer, "\nBY REFERENCE")?;
     writeln!(
         writer,
-        "target\tA_chains\tB_chains\tA_top1\tB_top1\tA_top3\tB_top3\tA_N50\tB_N50\tA_chains_to_90pct\tB_chains_to_90pct\tA_only_pair_bp\tB_only_pair_bp\tshared_pair_bp\tpair_Dice"
+        "reference\tA_chains\tB_chains\tA_top1\tB_top1\tA_top3\tB_top3\tA_N50\tB_N50\tA_chains_to_90pct\tB_chains_to_90pct\tA_only_pair_bp\tB_only_pair_bp\tshared_pair_bp\tpair_Dice"
     )?;
-    for name in &target_names {
-        let target_a = a.targets.get(name);
-        let target_b = b.targets.get(name);
+    for name in &reference_names {
+        let reference_a = a.references.get(name);
+        let reference_b = b.references.get(name);
         let pair = names
-            .target_ids
+            .reference_ids
             .get(name.as_slice())
-            .and_then(|id| agreement.targets.get(*id as usize))
+            .and_then(|id| agreement.references.get(*id as usize))
             .copied()
             .unwrap_or_default();
         writeln!(
             writer,
             "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             String::from_utf8_lossy(name),
-            target_a.map_or(0, TargetStats::chain_count),
-            target_b.map_or(0, TargetStats::chain_count),
-            percent(target_a.map_or(0.0, |target| target.top1_share)),
-            percent(target_b.map_or(0.0, |target| target.top1_share)),
-            percent(target_a.map_or(0.0, |target| target.top3_share)),
-            percent(target_b.map_or(0.0, |target| target.top3_share)),
-            target_a.map_or(0, |target| target.chain_n50),
-            target_b.map_or(0, |target| target.chain_n50),
-            target_a.map_or(0, |target| target.chains_90),
-            target_b.map_or(0, |target| target.chains_90),
+            reference_a.map_or(0, ReferenceStats::chain_count),
+            reference_b.map_or(0, ReferenceStats::chain_count),
+            percent(reference_a.map_or(0.0, |reference| reference.top1_share)),
+            percent(reference_b.map_or(0.0, |reference| reference.top1_share)),
+            percent(reference_a.map_or(0.0, |reference| reference.top3_share)),
+            percent(reference_b.map_or(0.0, |reference| reference.top3_share)),
+            reference_a.map_or(0, |reference| reference.chain_n50),
+            reference_b.map_or(0, |reference| reference.chain_n50),
+            reference_a.map_or(0, |reference| reference.chains_90),
+            reference_b.map_or(0, |reference| reference.chains_90),
             pair.a_pair_bp - pair.shared_pair_bp,
             pair.b_pair_bp - pair.shared_pair_bp,
             pair.shared_pair_bp,
@@ -778,14 +783,14 @@ fn write_by_sequence<W: Write>(
         )?;
     }
 
-    for name in &target_names {
-        if let Some(target) = a.targets.get(name) {
+    for name in &reference_names {
+        if let Some(reference) = a.references.get(name) {
             writeln!(writer, "\nTOP CHAINS A\t{}", String::from_utf8_lossy(name))?;
-            stats::write_top_chains(writer, &target.chain_summaries, top)?;
+            stats::write_top_chains(writer, &reference.chain_summaries, top)?;
         }
-        if let Some(target) = b.targets.get(name) {
+        if let Some(reference) = b.references.get(name) {
             writeln!(writer, "\nTOP CHAINS B\t{}", String::from_utf8_lossy(name))?;
-            stats::write_top_chains(writer, &target.chain_summaries, top)?;
+            stats::write_top_chains(writer, &reference.chain_summaries, top)?;
         }
     }
     Ok(())
@@ -824,7 +829,9 @@ mod tests {
     }
 
     fn parse_compare_args(argv: &[&str]) -> CompareArgs {
-        CompareHarness::try_parse_from(argv).expect("args parse").args
+        CompareHarness::try_parse_from(argv)
+            .expect("args parse")
+            .args
     }
 
     fn stats_text(text: &str) -> ChainStats {
@@ -851,16 +858,22 @@ mod tests {
         let mut names = NameInterner::default();
         let mappings_a = canonical_text(a, &mut names);
         let mappings_b = canonical_text(b, &mut names);
-        let agreement = mapping_agreement(&mappings_a, &mappings_b, names.target_names.len());
-        let target_a = stats_a.targets.get(b"chr1".as_slice()).expect("A target");
-        let target_b = stats_b.targets.get(b"chr1".as_slice()).expect("B target");
+        let agreement = mapping_agreement(&mappings_a, &mappings_b, names.reference_names.len());
+        let reference_a = stats_a
+            .references
+            .get(b"chr1".as_slice())
+            .expect("A reference");
+        let reference_b = stats_b
+            .references
+            .get(b"chr1".as_slice())
+            .expect("B reference");
 
         assert_eq!(agreement.a_pair_bp, 24);
         assert_eq!(agreement.b_pair_bp, 24);
         assert_eq!(agreement.shared_pair_bp, 24);
-        assert_eq!(target_a.top1_share, 1.0);
-        assert_eq!(target_b.top1_share, 0.5);
-        assert_eq!((target_a.chains_90, target_b.chains_90), (1, 2));
+        assert_eq!(reference_a.top1_share, 1.0);
+        assert_eq!(reference_b.top1_share, 0.5);
+        assert_eq!((reference_a.chains_90, reference_b.chains_90), (1, 2));
         assert!(more_fragmented(&stats_b, &stats_a));
     }
 
@@ -889,8 +902,8 @@ mod tests {
         let a = canonical_text(duplicated, &mut names);
         let b = canonical_text(shifted, &mut names);
         let c = canonical_text(different_query, &mut names);
-        let overlap = mapping_agreement(&a, &b, names.target_names.len());
-        let mismatch = mapping_agreement(&a, &c, names.target_names.len());
+        let overlap = mapping_agreement(&a, &b, names.reference_names.len());
+        let mismatch = mapping_agreement(&a, &c, names.reference_names.len());
 
         assert_eq!(
             (overlap.a_pair_bp, overlap.b_pair_bp, overlap.shared_pair_bp),
@@ -907,7 +920,7 @@ mod tests {
         let mut names = NameInterner::default();
         let mappings_a = canonical_text(a, &mut names);
         let mappings_b = canonical_text(b, &mut names);
-        let agreement = mapping_agreement(&mappings_a, &mappings_b, names.target_names.len());
+        let agreement = mapping_agreement(&mappings_a, &mappings_b, names.reference_names.len());
 
         assert_eq!(mappings_a, mappings_b);
         assert_eq!(agreement.shared_pair_bp, 10);
@@ -919,11 +932,11 @@ mod tests {
         let b = stats_text("chain 1 chr1 101 + 0 10 q1 100 + 0 10 2\n10\n\n");
         let error = ensure_compatible(&a, &b).expect_err("size conflict");
 
-        assert!(error.to_string().contains("conflicting target sizes"));
+        assert!(error.to_string().contains("conflicting reference sizes"));
     }
 
     #[test]
-    fn coverage_sweep_counts_target_and_query_multimapping() {
+    fn coverage_sweep_counts_reference_and_query_multimapping() {
         let text = "chain 1 chr1 100 + 0 10 q1 100 + 0 10 1\n10\n\n\
                     chain 1 chr1 100 + 0 10 q2 100 + 0 10 2\n10\n\n\
                     chain 1 chr2 100 + 0 10 q1 100 + 0 10 3\n10\n\n";
@@ -931,8 +944,8 @@ mod tests {
         let mappings = canonical_text(text, &mut names);
         let coverage = coverage(&mappings).expect("coverage");
 
-        assert_eq!(coverage.target_covered_bp, 20);
-        assert_eq!(coverage.target_multi_bp, 10);
+        assert_eq!(coverage.reference_covered_bp, 20);
+        assert_eq!(coverage.reference_multi_bp, 10);
         assert_eq!(coverage.query_covered_bp, 20);
         assert_eq!(coverage.query_multi_bp, 10);
     }
@@ -950,7 +963,13 @@ mod tests {
     #[test]
     fn parses_memory_ceiling_flag() {
         let args = parse_compare_args(&[
-            "compare", "-a", "a.chain", "-b", "b.chain", "--memory-ceiling", "32",
+            "compare",
+            "-a",
+            "a.chain",
+            "-b",
+            "b.chain",
+            "--memory-ceiling",
+            "32",
         ]);
         assert_eq!(args.memory_ceiling, 32);
 

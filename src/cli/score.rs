@@ -24,14 +24,14 @@ use super::output::CompressArgs;
 ///
 /// Recomputes each chain's score from sequence, equivalent to UCSC
 /// `chainScore`: the input header score is ignored, every chain is rescored
-/// from the target/query sequences, and chains scoring below `--min-score`
+/// from the reference/query sequences, and chains scoring below `--min-score`
 /// are dropped. Output preserves input order by default (a streaming, parallel
 /// path); `--sort-by-score` opts into kent's score-descending order.
 ///
 /// # Examples
 ///
 /// ```bash
-/// chaintools score --reference target.2bit --query query.2bit --chain input.chain --out-chain scored.chain
+/// chaintools score --reference reference.2bit --query query.2bit --chain input.chain --out-chain scored.chain
 /// ```
 #[derive(Debug, Args)]
 pub struct ScoreArgs {
@@ -39,7 +39,7 @@ pub struct ScoreArgs {
         short = 'r',
         long = "reference",
         value_name = "PATH",
-        help = "Path to the reference (target) sequence file (.2bit, .fa, .fasta, .fna, and gzip variants)."
+        help = "Path to the reference sequence file (.2bit, .fa, .fasta, .fna, and gzip variants)."
     )]
     reference: PathBuf,
 

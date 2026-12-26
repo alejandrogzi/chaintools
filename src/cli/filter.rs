@@ -66,19 +66,21 @@ pub struct FilterArgs {
 
     #[arg(
         short = 'T',
-        long = "target-names",
+        long = "reference-names",
+        alias = "target-names",
         value_name = "NAMES",
-        help = "Restrict target side to sequences named"
+        help = "Restrict reference side to sequences named"
     )]
-    target_names: Option<NameSet>,
+    reference_names: Option<NameSet>,
 
     #[arg(
         short = 'K',
-        long = "exclude-target-names",
+        long = "exclude-reference-names",
+        alias = "exclude-target-names",
         value_name = "NAMES",
-        help = "Restrict target side to sequences not named"
+        help = "Restrict reference side to sequences not named"
     )]
-    excluded_target_names: Option<NameSet>,
+    excluded_reference_names: Option<NameSet>,
 
     #[arg(
         short = 'i',
@@ -138,35 +140,39 @@ pub struct FilterArgs {
 
     #[arg(
         short = 'S',
-        long = "min-target-start",
+        long = "min-reference-start",
+        alias = "min-target-start",
         value_name = "POSITION",
-        help = "Restrict to chains with target start at least N"
+        help = "Restrict to chains with reference start at least N"
     )]
-    target_start_min: Option<u64>,
+    reference_start_min: Option<u64>,
 
     #[arg(
         short = 's',
-        long = "max-target-start",
+        long = "max-reference-start",
+        alias = "max-target-start",
         value_name = "POSITION",
-        help = "Restrict to chains with target start less than N"
+        help = "Restrict to chains with reference start less than N"
     )]
-    target_start_max: Option<u64>,
+    reference_start_max: Option<u64>,
 
     #[arg(
         short = 'H',
-        long = "min-target-end",
+        long = "min-reference-end",
+        alias = "min-target-end",
         value_name = "POSITION",
-        help = "Restrict to chains with target end at least N"
+        help = "Restrict to chains with reference end at least N"
     )]
-    target_end_min: Option<u64>,
+    reference_end_min: Option<u64>,
 
     #[arg(
         short = 'j',
-        long = "max-target-end",
+        long = "max-reference-end",
+        alias = "max-target-end",
         value_name = "POSITION",
-        help = "Restrict to chains with target end less than N"
+        help = "Restrict to chains with reference end less than N"
     )]
-    target_end_max: Option<u64>,
+    reference_end_max: Option<u64>,
 
     #[arg(
         short = 'D',
@@ -186,19 +192,21 @@ pub struct FilterArgs {
 
     #[arg(
         short = 'F',
-        long = "target-overlap-start",
+        long = "reference-overlap-start",
+        alias = "target-overlap-start",
         value_name = "POSITION",
-        help = "Restrict to chains where target overlaps region starting here"
+        help = "Restrict to chains where reference overlaps region starting here"
     )]
-    target_overlap_start: Option<u64>,
+    reference_overlap_start: Option<u64>,
 
     #[arg(
         short = 'f',
-        long = "target-overlap-end",
+        long = "reference-overlap-end",
+        alias = "target-overlap-end",
         value_name = "POSITION",
-        help = "Restrict to chains where target overlaps region ending here"
+        help = "Restrict to chains where reference overlaps region ending here"
     )]
-    target_overlap_end: Option<u64>,
+    reference_overlap_end: Option<u64>,
 
     #[arg(
         short = 'V',
@@ -230,11 +238,12 @@ pub struct FilterArgs {
     query_min_gap: Option<u64>,
 
     #[arg(
-        long = "min-target-gap",
+        long = "min-reference-gap",
+        alias = "min-target-gap",
         value_name = "BASES",
-        help = "Pass chains with minimum target gap size of at least N"
+        help = "Pass chains with minimum reference gap size of at least N"
     )]
-    target_min_gap: Option<u64>,
+    reference_min_gap: Option<u64>,
 
     #[arg(
         long = "max-query-gap",
@@ -244,11 +253,12 @@ pub struct FilterArgs {
     query_max_gap: Option<u64>,
 
     #[arg(
-        long = "max-target-gap",
+        long = "max-reference-gap",
+        alias = "max-target-gap",
         value_name = "BASES",
-        help = "Pass chains with maximum target gap size no larger than N"
+        help = "Pass chains with maximum reference gap size no larger than N"
     )]
-    target_max_gap: Option<u64>,
+    reference_max_gap: Option<u64>,
 
     #[arg(
         long = "min-query-span",
@@ -265,18 +275,20 @@ pub struct FilterArgs {
     query_max_size: Option<u64>,
 
     #[arg(
-        long = "min-target-span",
+        long = "min-reference-span",
+        alias = "min-target-span",
         value_name = "BASES",
-        help = "Minimum size of spanned target region"
+        help = "Minimum size of spanned reference region"
     )]
-    target_min_size: Option<u64>,
+    reference_min_size: Option<u64>,
 
     #[arg(
-        long = "max-target-span",
+        long = "max-reference-span",
+        alias = "max-target-span",
         value_name = "BASES",
-        help = "Maximum size of spanned target region"
+        help = "Maximum size of spanned reference region"
     )]
-    target_max_size: Option<u64>,
+    reference_max_size: Option<u64>,
 
     #[arg(
         long = "exclude-random",
@@ -344,8 +356,8 @@ impl std::fmt::Display for OutputFormat {
 
 #[derive(Debug, Clone, Copy)]
 struct CBlock {
-    target_start: u64,
-    target_end: u64,
+    reference_start: u64,
+    reference_end: u64,
     query_start: u64,
     query_end: u64,
 }
@@ -589,7 +601,7 @@ fn validate_block_span(header: &OwnedChainHeader, blocks: &[CBlock]) -> Result<(
         }));
     };
     if last.query_end != u64::from(header.query_end)
-        || last.target_end != u64::from(header.reference_end)
+        || last.reference_end != u64::from(header.reference_end)
     {
         return Err(CliError::Chain(ChainError::Format {
             offset: header.offset,
@@ -623,18 +635,18 @@ fn validate_block_span_from_blocks(
     }
 
     let mut query = u64::from(header.query_start);
-    let mut target = u64::from(header.reference_start);
+    let mut reference = u64::from(header.reference_start);
     for (ix, block) in blocks.iter().enumerate() {
         let size = u64::from(block.size);
         query += size;
-        target += size;
+        reference += size;
         if ix + 1 < blocks.len() {
             query += u64::from(block.gap_query);
-            target += u64::from(block.gap_reference);
+            reference += u64::from(block.gap_reference);
         }
     }
 
-    if query != u64::from(header.query_end) || target != u64::from(header.reference_end) {
+    if query != u64::from(header.query_end) || reference != u64::from(header.reference_end) {
         return Err(CliError::Chain(ChainError::Format {
             offset: header.offset,
             msg: "chain block coordinates do not match header end".into(),
@@ -657,18 +669,18 @@ fn validate_block_span_from_blocks(
 /// Returns vector of blocks with absolute coordinates
 fn absolute_blocks(header: &OwnedChainHeader, blocks: &[Block]) -> Vec<CBlock> {
     let mut query = u64::from(header.query_start);
-    let mut target = u64::from(header.reference_start);
+    let mut reference = u64::from(header.reference_start);
     let mut absolute = Vec::with_capacity(blocks.len());
 
     for block in blocks {
         let size = u64::from(block.size);
         absolute.push(CBlock {
-            target_start: target,
-            target_end: target + size,
+            reference_start: reference,
+            reference_end: reference + size,
             query_start: query,
             query_end: query + size,
         });
-        target += size + u64::from(block.gap_reference);
+        reference += size + u64::from(block.gap_reference);
         query += size + u64::from(block.gap_query);
     }
 
@@ -696,13 +708,13 @@ fn merge_adjacent_blocks_ucsc(blocks: &mut Vec<CBlock>) -> usize {
             None => kept.push(ix),
             Some(last_ix)
                 if blocks[last_ix].query_end != blocks[ix].query_start
-                    || blocks[last_ix].target_end != blocks[ix].target_start =>
+                    || blocks[last_ix].reference_end != blocks[ix].reference_start =>
             {
                 kept.push(ix);
             }
             Some(last_ix) => {
                 blocks[last_ix].query_end = blocks[ix].query_end;
-                blocks[last_ix].target_end = blocks[ix].target_end;
+                blocks[last_ix].reference_end = blocks[ix].reference_end;
                 merge_count += 1;
             }
         }
@@ -727,10 +739,10 @@ fn merge_adjacent_blocks_ucsc(blocks: &mut Vec<CBlock>) -> usize {
 fn passes_header_filters(args: &FilterArgs, header: &OwnedChainHeader) -> bool {
     let query_start = u64::from(header.query_start);
     let query_end = u64::from(header.query_end);
-    let target_start = u64::from(header.reference_start);
-    let target_end = u64::from(header.reference_end);
+    let reference_start = u64::from(header.reference_start);
+    let reference_end = u64::from(header.reference_end);
     let query_size = query_end - query_start;
-    let target_size = target_end - target_start;
+    let reference_size = reference_end - reference_start;
 
     if args
         .query_names
@@ -747,14 +759,14 @@ fn passes_header_filters(args: &FilterArgs, header: &OwnedChainHeader) -> bool {
         return false;
     }
     if args
-        .target_names
+        .reference_names
         .as_ref()
         .is_some_and(|names| !names.contains(&header.reference_name))
     {
         return false;
     }
     if args
-        .excluded_target_names
+        .excluded_reference_names
         .as_ref()
         .is_some_and(|names| names.contains(&header.reference_name))
     {
@@ -779,13 +791,21 @@ fn passes_header_filters(args: &FilterArgs, header: &OwnedChainHeader) -> bool {
     {
         return false;
     }
-    if args.target_start_min.is_some_and(|min| target_start < min)
-        || args.target_start_max.is_some_and(|max| target_start >= max)
+    if args
+        .reference_start_min
+        .is_some_and(|min| reference_start < min)
+        || args
+            .reference_start_max
+            .is_some_and(|max| reference_start >= max)
     {
         return false;
     }
-    if args.target_end_min.is_some_and(|min| target_end < min)
-        || args.target_end_max.is_some_and(|max| target_end >= max)
+    if args
+        .reference_end_min
+        .is_some_and(|min| reference_end < min)
+        || args
+            .reference_end_max
+            .is_some_and(|max| reference_end >= max)
     {
         return false;
     }
@@ -797,21 +817,25 @@ fn passes_header_filters(args: &FilterArgs, header: &OwnedChainHeader) -> bool {
         return false;
     }
     if args
-        .target_overlap_start
-        .is_some_and(|start| target_end < start)
+        .reference_overlap_start
+        .is_some_and(|start| reference_end < start)
         || args
-            .target_overlap_end
-            .is_some_and(|end| target_start >= end)
+            .reference_overlap_end
+            .is_some_and(|end| reference_start >= end)
     {
         return false;
     }
     if args.query_min_size.is_some_and(|min| query_size < min)
-        || args.target_min_size.is_some_and(|min| target_size < min)
+        || args
+            .reference_min_size
+            .is_some_and(|min| reference_size < min)
     {
         return false;
     }
     if args.query_max_size.is_some_and(|max| query_size > max)
-        || args.target_max_size.is_some_and(|max| target_size > max)
+        || args
+            .reference_max_size
+            .is_some_and(|max| reference_size > max)
     {
         return false;
     }
@@ -872,8 +896,8 @@ fn passes_block_filters_blocks(args: &FilterArgs, blocks: &[Block]) -> bool {
         return false;
     }
     if args
-        .target_min_gap
-        .is_some_and(|min| target_max_gap_blocks(blocks) < min)
+        .reference_min_gap
+        .is_some_and(|min| reference_max_gap_blocks(blocks) < min)
     {
         return false;
     }
@@ -884,8 +908,8 @@ fn passes_block_filters_blocks(args: &FilterArgs, blocks: &[Block]) -> bool {
         return false;
     }
     if args
-        .target_max_gap
-        .is_some_and(|max| target_max_gap_blocks(blocks) > max)
+        .reference_max_gap
+        .is_some_and(|max| reference_max_gap_blocks(blocks) > max)
     {
         return false;
     }
@@ -917,8 +941,8 @@ fn passes_block_filters_absolute(args: &FilterArgs, blocks: &[CBlock]) -> bool {
         return false;
     }
     if args
-        .target_min_gap
-        .is_some_and(|min| target_max_gap(blocks) < min)
+        .reference_min_gap
+        .is_some_and(|min| reference_max_gap(blocks) < min)
     {
         return false;
     }
@@ -929,8 +953,8 @@ fn passes_block_filters_absolute(args: &FilterArgs, blocks: &[CBlock]) -> bool {
         return false;
     }
     if args
-        .target_max_gap
-        .is_some_and(|max| target_max_gap(blocks) > max)
+        .reference_max_gap
+        .is_some_and(|max| reference_max_gap(blocks) > max)
     {
         return false;
     }
@@ -959,9 +983,9 @@ fn query_max_gap_blocks(blocks: &[Block]) -> u64 {
         .unwrap_or(0)
 }
 
-/// Returns the maximum target gap size from raw blocks.
-/// Maximum target gap from raw blocks.
-fn target_max_gap_blocks(blocks: &[Block]) -> u64 {
+/// Returns the maximum reference gap size from raw blocks.
+/// Maximum reference gap from raw blocks.
+fn reference_max_gap_blocks(blocks: &[Block]) -> u64 {
     blocks
         .iter()
         .take(blocks.len().saturating_sub(1))
@@ -974,7 +998,7 @@ fn target_max_gap_blocks(blocks: &[Block]) -> u64 {
 fn max_gapless(blocks: &[CBlock]) -> u64 {
     blocks
         .iter()
-        .map(|block| block.target_end - block.target_start)
+        .map(|block| block.reference_end - block.reference_start)
         .max()
         .unwrap_or(0)
 }
@@ -988,11 +1012,11 @@ fn query_max_gap(blocks: &[CBlock]) -> u64 {
         .unwrap_or(0)
 }
 
-/// Returns the maximum target gap from absolute blocks.
-fn target_max_gap(blocks: &[CBlock]) -> u64 {
+/// Returns the maximum reference gap from absolute blocks.
+fn reference_max_gap(blocks: &[CBlock]) -> u64 {
     blocks
         .windows(2)
-        .map(|pair| pair[1].target_start - pair[0].target_end)
+        .map(|pair| pair[1].reference_start - pair[0].reference_end)
         .max()
         .unwrap_or(0)
 }
@@ -1027,13 +1051,13 @@ fn write_chain_absolute<W: Write>(
     line.header(header, header.id)?;
     for (ix, block) in blocks.iter().enumerate() {
         if output_format == OutputFormat::Long {
-            line.number(block.target_start, b'\t')?;
+            line.number(block.reference_start, b'\t')?;
             line.number(block.query_start, b'\t')?;
         }
-        let size = block.target_end - block.target_start;
+        let size = block.reference_end - block.reference_start;
         if let Some(next) = blocks.get(ix + 1) {
             line.number(size, b'\t')?;
-            line.number(next.target_start - block.target_end, b'\t')?;
+            line.number(next.reference_start - block.reference_end, b'\t')?;
             line.number(next.query_start - block.query_end, b'\n')?;
         } else {
             line.number(size, b'\n')?;
@@ -1258,14 +1282,14 @@ mod tests {
         assert_eq!(query_stdout, CHAIN_A);
         assert_eq!(query_stderr, "");
 
-        let (target_stdout, target_stderr) = run_ok(vec![
-            arg("--min-target-gap"),
+        let (reference_stdout, reference_stderr) = run_ok(vec![
+            arg("--min-reference-gap"),
             arg("10"),
             arg("--chain"),
             input.arg(),
         ]);
-        assert_eq!(target_stdout, CHAIN_C);
-        assert_eq!(target_stderr, "");
+        assert_eq!(reference_stdout, CHAIN_C);
+        assert_eq!(reference_stderr, "");
     }
 
     #[test]
@@ -1301,7 +1325,7 @@ mod tests {
     }
 
     #[test]
-    fn comments_and_the_target_strand_are_kept() {
+    fn comments_and_the_reference_strand_are_kept() {
         let first = TempChain::new(&format!("##matrix=a\n{CHAIN_A}#between\n{CHAIN_C}#end\n"));
         let minus = CHAIN_A.replacen("1000 +", "1000 -", 1);
         let second = TempChain::new(&format!("##matrix=b\n{minus}"));
@@ -1316,10 +1340,26 @@ mod tests {
         assert_eq!(run(&["--merge-zero-gaps"]), all);
         // Those of dropped chains stay too.
         assert_eq!(
-            run(&["--target-names", "chr3"]),
+            run(&["--reference-names", "chr3"]),
             format!("##matrix=a\n#between\n{CHAIN_C}#end\n##matrix=b\n")
         );
         assert!(run(&["--output-format", "long"]).contains("chain 100 chr1 1000 - 10 60 "));
+    }
+
+    #[test]
+    fn options_of_the_reference_keep_their_old_names() {
+        let command = <FilterHarness as clap::CommandFactory>::command();
+        let mut renamed = 0;
+        for option in command.get_arguments() {
+            let name = option.get_long().unwrap_or_default();
+            if name.contains("reference") {
+                let old = name.replace("reference", "target");
+                let names = option.get_all_aliases().unwrap_or_default();
+                assert!(names.contains(&old.as_str()), "--{name}");
+                renamed += 1;
+            }
+        }
+        assert_eq!(renamed, 12);
     }
 
     #[test]

@@ -31,7 +31,7 @@
 Maps BED intervals through a chain, in one direction:
 
 ```text
-chain reference/target  →  chain query
+chain reference  →  chain query
 ```
 
 No genome sequence is required: a chain carries all the geometry.

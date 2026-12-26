@@ -84,7 +84,7 @@ defines the complete denominator, including mitochondrial DNA and scaffolds.
 Only positive-length alignment blocks are marked. Full chain spans and the gaps
 between blocks are never treated as aligned. `--side query` converts minus-strand
 query blocks to forward genomic coordinates before intersecting the annotation.
-The target/reference strand must be `+`, and malformed block spans are rejected.
+The reference strand must be `+`, and malformed block spans are rejected.
 
 ## Output
 

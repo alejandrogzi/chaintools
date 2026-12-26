@@ -113,12 +113,13 @@ impl SortArgs {
 /// # Variants
 ///
 /// * `Score` - Sort by chain score (descending), tie-breaks by ID
-/// * `Target` - Sort by target (reference) sequence name then start position
+/// * `Reference` - Sort by reference sequence name then start position
 /// * `Query` - Sort by query sequence name then start position
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum SortBy {
     Score,
-    Target,
+    #[value(alias = "target")]
+    Reference,
     Query,
 }
 
@@ -126,7 +127,7 @@ impl std::fmt::Display for SortBy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             SortBy::Score => f.write_str("score"),
-            SortBy::Target => f.write_str("target"),
+            SortBy::Reference => f.write_str("reference"),
             SortBy::Query => f.write_str("query"),
         }
     }
@@ -259,7 +260,7 @@ impl IndexTracker {
 /// chaintools sort --chain input.chain --out-chain sorted.chain --sort-by score
 ///
 /// # Sort by reference sequence
-/// chaintools sort --chain input.chain --out-chain by_ref.chain --sort-by target
+/// chaintools sort --chain input.chain --out-chain by_ref.chain --sort-by reference
 /// ```
 pub fn run<R, W, E>(
     args: SortArgs,
@@ -520,7 +521,7 @@ impl SortBy {
     fn criterion(self) -> SortCriterion {
         match self {
             SortBy::Score => SortCriterion::Score,
-            SortBy::Target => SortCriterion::Reference,
+            SortBy::Reference => SortCriterion::Reference,
             SortBy::Query => SortCriterion::Query,
         }
     }
@@ -546,9 +547,9 @@ mod tests {
     const SCORE_TIE_A: &str = "chain 100 chr2 1000 + 40 80 qry2 500 + 30 70 5\n40\n\n";
     const SCORE_TIE_B: &str = "chain 100 chr1 1000 + 10 50 qry3 500 + 15 55 2\n40\n\n";
     const SCORE_TIE_C: &str = "chain 300 chr3 1000 + 0 30 qry1 500 + 0 30 9\n30\n\n";
-    const TARGET_A: &str = "chain 90 chr1 1000 + 50 90 qryB 500 + 10 50 7\n40\n\n";
-    const TARGET_B: &str = "chain 80 chr1 1000 + 10 45 qryA 500 + 20 55 4\n35\n\n";
-    const TARGET_C: &str = "chain 70 chr2 1000 + 0 20 qryC 500 + 0 20 3\n20\n\n";
+    const REFERENCE_A: &str = "chain 90 chr1 1000 + 50 90 qryB 500 + 10 50 7\n40\n\n";
+    const REFERENCE_B: &str = "chain 80 chr1 1000 + 10 45 qryA 500 + 20 55 4\n35\n\n";
+    const REFERENCE_C: &str = "chain 70 chr2 1000 + 0 20 qryC 500 + 0 20 3\n20\n\n";
 
     static NEXT_TEMP_ID: AtomicUsize = AtomicUsize::new(0);
 
@@ -646,7 +647,7 @@ mod tests {
     }
 
     #[test]
-    fn target_sort_matches_name_then_start() {
+    fn reference_sort_matches_name_then_start() {
         // Of the sequence only the name counts before the start, not its size.
         let small = "chain 5 chr9 100 + 30 40 qry1 100 + 0 10 8\n10\n\n";
         let large = "chain 5 chr9 200 + 10 20 qry1 100 + 0 10 9\n10\n\n";
@@ -654,17 +655,22 @@ mod tests {
         let short = "chain 5 chr9 200 + 50 60 qry1 100 + 0 10 9\n10\n\n";
         let long = "chain 5 chr9 200 + 50 70 qry1 100 + 0 20 9\n20\n\n";
         let input = TempChain::new(&format!(
-            "{long}{short}{small}{large}{TARGET_A}{TARGET_B}{TARGET_C}"
+            "{long}{short}{small}{large}{REFERENCE_A}{REFERENCE_B}{REFERENCE_C}"
         ));
 
         let (stdout, stderr) = run_ok(
-            vec![arg("--sort-by"), arg("target"), arg("--chain"), input.arg()],
+            vec![
+                arg("--sort-by"),
+                arg("reference"),
+                arg("--chain"),
+                input.arg(),
+            ],
             b"",
         );
 
         assert_eq!(
             String::from_utf8(stdout).unwrap(),
-            format!("{TARGET_B}{TARGET_A}{TARGET_C}{large}{small}{short}{long}")
+            format!("{REFERENCE_B}{REFERENCE_A}{REFERENCE_C}{large}{small}{short}{long}")
         );
         assert_eq!(stderr, b"");
     }
@@ -707,13 +713,14 @@ mod tests {
     }
 
     #[test]
-    fn rename_follows_explicit_target_sort() {
+    fn rename_follows_explicit_reference_sort() {
         let (stdout, stderr) = run_ok(
+            // The old name of `reference`.
             vec![arg("--rename"), arg("--sort-by"), arg("target")],
             b"chain 9 chr2 10 + 0 5 qry2 10 + 0 5 50\n5\n\nchain 5 chr1 10 + 0 5 qry1 10 + 0 5 60\n5\n\n",
         );
 
-        // Sorted by target (chr1 before chr2); ids follow that order: 1, 2.
+        // Sorted by reference (chr1 before chr2); ids follow that order: 1, 2.
         assert_eq!(
             String::from_utf8(stdout).unwrap(),
             "chain 5 chr1 10 + 0 5 qry1 10 + 0 5 1\n5\n\nchain 9 chr2 10 + 0 5 qry2 10 + 0 5 2\n5\n\n"
@@ -780,14 +787,14 @@ mod tests {
     }
 
     #[test]
-    fn out_index_uses_name_groups_for_target_sort() {
-        let input = TempChain::new(&format!("{TARGET_A}{TARGET_B}{TARGET_C}"));
+    fn out_index_uses_name_groups_for_reference_sort() {
+        let input = TempChain::new(&format!("{REFERENCE_A}{REFERENCE_B}{REFERENCE_C}"));
         let index = TempPath::new("tab");
 
         let (stdout, stderr) = run_ok(
             vec![
                 arg("--sort-by"),
-                arg("target"),
+                arg("reference"),
                 arg("--chain"),
                 input.arg(),
                 arg("--out-index"),
@@ -802,7 +809,7 @@ mod tests {
         );
         assert_eq!(
             String::from_utf8(stdout).unwrap(),
-            format!("{TARGET_B}{TARGET_A}{TARGET_C}")
+            format!("{REFERENCE_B}{REFERENCE_A}{REFERENCE_C}")
         );
         assert_eq!(stderr, b"");
     }

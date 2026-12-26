@@ -21,7 +21,7 @@ const DEFAULT_MIN_MATCH: f64 = 0.95;
 
 /// Command-line arguments for the liftover subcommand.
 ///
-/// Maps intervals given on a chain's reference/target assembly onto its query
+/// Maps intervals given on a chain's reference assembly onto its query
 /// assembly. No genome sequence is needed: a chain carries all the geometry.
 /// For the opposite direction, swap the chain first (`chaintools swap`).
 ///
@@ -36,7 +36,7 @@ pub struct LiftoverArgs {
         short = 'c',
         long = "chain",
         value_name = "PATH",
-        help = "Path to the .chain file mapping reference/target coordinates onto query coordinates."
+        help = "Path to the .chain file mapping reference coordinates onto query coordinates."
     )]
     chain: PathBuf,
 
@@ -44,7 +44,7 @@ pub struct LiftoverArgs {
         short = 'b',
         long = "bed",
         value_name = "PATH",
-        help = "Path to the input BED file, in reference/target coordinates."
+        help = "Path to the input BED file, in reference coordinates."
     )]
     bed: PathBuf,
 
@@ -232,7 +232,7 @@ fn validate_output_paths(args: &LiftoverArgs) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Per-reference interval index over whole chain target spans.
+/// Per-reference interval index over whole chain reference spans.
 ///
 /// ponytail: index whole chain spans, then inspect candidate blocks. If
 /// profiling shows candidate traversal dominates on pathological high-overlap
@@ -249,7 +249,7 @@ impl LiftoverIndex {
     /// Parses the chain file once, validating each chain and indexing its span.
     ///
     /// Chains are kept parsed in memory because every BED record may query any
-    /// of them; only the target span plus a `Vec` index goes into the interval
+    /// of them; only the reference span plus a `Vec` index goes into the interval
     /// index, so chains are never cloned.
     fn build(path: &Path) -> Result<Self, CliError> {
         let mut reader = open_chains(path)?;
@@ -305,7 +305,7 @@ impl LiftoverIndex {
         })
     }
 
-    /// Returns the indices of chains whose target span overlaps `[start, end)`.
+    /// Returns the indices of chains whose reference span overlaps `[start, end)`.
     ///
     /// Order follows the interval index, which sorts by span, so it never
     /// depends on `HashMap` iteration order.
@@ -322,13 +322,13 @@ fn validate_chain(chain: &OwnedChain, offset: usize) -> Result<(), CliError> {
     if chain.reference_strand != Strand::Plus {
         return Err(CliError::Chain(format_error(
             offset,
-            "liftover requires chains whose target strand is +; run `chaintools swap` to canonicalize",
+            "liftover requires chains whose reference strand is +; run `chaintools swap` to canonicalize",
         )));
     }
     if chain.reference_start > chain.reference_end {
         return Err(CliError::Chain(format_error(
             offset,
-            "chain target span is inverted",
+            "chain reference span is inverted",
         )));
     }
     if chain.query_start > chain.query_end {
@@ -340,7 +340,7 @@ fn validate_chain(chain: &OwnedChain, offset: usize) -> Result<(), CliError> {
     if chain.reference_end > chain.reference_size {
         return Err(CliError::Chain(format_error(
             offset,
-            "chain target span exceeds its sequence size",
+            "chain reference span exceeds its sequence size",
         )));
     }
     if chain.query_end > chain.query_size {
@@ -415,7 +415,7 @@ impl fmt::Display for UnmappedReason {
     }
 }
 
-/// The target and query coordinates at which a block starts.
+/// The reference and query coordinates at which a block starts.
 type Mark = (u64, u64);
 
 /// Blocks from one mark to the next.
@@ -445,7 +445,7 @@ fn marks(chain: &OwnedChain) -> Vec<Mark> {
 ///
 /// # Arguments
 ///
-/// * `chain` - Candidate chain, target side on `+`
+/// * `chain` - Candidate chain, reference side on `+`
 /// * `marks` - Its [`marks`]
 /// * `start` - Source interval start, 0-based
 /// * `end` - Source interval end, exclusive
@@ -930,7 +930,7 @@ mod tests {
     /// Two blocks with a gap on both sides: chr1:100-150 and chr1:200-250.
     const CHAIN_GAP: &str =
         "chain 300 chr1 1000 + 100 250 qry1 2000 + 500 640 3\n50\t50\t40\n50\n\n";
-    /// A target-only gap: chr1:100-150 and chr1:200-250 stay contiguous on qry1.
+    /// A reference-only gap: chr1:100-150 and chr1:200-250 stay contiguous on qry1.
     const CHAIN_REF_GAP: &str =
         "chain 310 chr1 1000 + 100 250 qry1 2000 + 500 600 5\n50\t50\t0\n50\n\n";
     /// A query-only gap: chr1:100-200 is contiguous but qry1 jumps 40 bases.
@@ -1146,15 +1146,15 @@ mod tests {
     }
 
     #[test]
-    fn index_rejects_a_minus_target_strand() {
+    fn index_rejects_a_minus_reference_strand() {
         let fixture = fixture(
             "chain 100 chr1 1000 - 100 200 qry1 2000 + 500 600 1\n100\n\n",
             "",
         );
         let err = LiftoverIndex::build(&fixture.chain)
-            .expect_err("minus target strand should be rejected")
+            .expect_err("minus reference strand should be rejected")
             .to_string();
-        assert!(err.contains("target strand is +"), "{err}");
+        assert!(err.contains("reference strand is +"), "{err}");
     }
 
     #[test]
@@ -1166,7 +1166,7 @@ mod tests {
         let err = LiftoverIndex::build(&fixture.chain)
             .expect_err("short block list should be rejected")
             .to_string();
-        assert!(err.contains("do not sum to the target span"), "{err}");
+        assert!(err.contains("do not sum to the reference span"), "{err}");
     }
 
     // --- Milestone 2: interval mapper --------------------------------------
@@ -1257,7 +1257,7 @@ mod tests {
     }
 
     #[test]
-    fn maps_across_a_target_only_gap() {
+    fn maps_across_a_reference_only_gap() {
         let segments = map(CHAIN_REF_GAP, 100, 250);
         assert_eq!(segments.len(), 2);
         assert_eq!((segments[0].query_start, segments[0].query_end), (500, 550));
@@ -1288,7 +1288,7 @@ mod tests {
             .iter()
             .map(|segment| segment.source_end - segment.source_start)
             .sum();
-        // The 50 unaligned target bases in the gap are not mapped.
+        // The 50 unaligned reference bases in the gap are not mapped.
         assert_eq!(mapped, 100);
     }
 
@@ -1480,7 +1480,7 @@ mod tests {
 
     // --- Milestone 4: multiple mappings -----------------------------------
 
-    /// Two chains that both place chr1:100-200 in full, on different targets.
+    /// Two chains that both place chr1:100-200 in full, on different queries.
     const CHAIN_DUPLICATES: &str = concat!(
         "chain 500 chr1 1000 + 100 200 qry1 2000 + 500 600 1\n100\n\n",
         "chain 900 chr1 1000 + 100 200 qry2 2000 + 300 400 2\n100\n\n"

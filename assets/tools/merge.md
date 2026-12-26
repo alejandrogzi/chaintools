@@ -49,7 +49,7 @@ Renaming:
 - renaming is applied only to the final sorted output (both the in-memory and external-merge paths); original IDs are otherwise preserved
 
 Notes:
-- `reference` is the target/reference-name sort used elsewhere as target sort
+- `reference` sorts by reference name, then reference start, as `sort --sort-by reference` does
 - unsorted merge preserves input text order and only inserts record separators when needed between files
 - sorted merge preserves metadata lines, then emits sorted chains
 - sorted merge deduplicates metadata lines at the byte level: an identical metadata line appearing in more than one input (e.g. files produced by a previous split) is emitted once, in first-seen order

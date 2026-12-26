@@ -231,8 +231,8 @@ size
 
 Where:
 - `score`: Alignment score (signed 64-bit integer)
-- `tName`, `qName`: Target and query sequence names
-- `tSize`, `qSize`: Target and query sequence lengths
+- `tName`, `qName`: Reference and query sequence names
+- `tSize`, `qSize`: Reference and query sequence lengths
 - `tStrand`, `qStrand`: Strand orientation (+ or -)
 - `tStart`, `tEnd`, `qStart`, `qEnd`: Alignment coordinates
 - `id`: Chain identifier
