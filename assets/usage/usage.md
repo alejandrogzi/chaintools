@@ -127,6 +127,8 @@ for segment in net.segments(vec![place], genomes, Some(KENT_MAX_GAP)) {
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
+For millions of alignments, `with_scoring(false)` leaves out their scores and
+`next_into` fills one `SegmentBuf` again and again instead of making new buffers.
 `TableReader` does the same for all chains, `NetLayerReader::pieces` gives the parts
 of chains with what the net says of them, and `table::Writer::new(Layer::Net)` makes
 such a table in a program.

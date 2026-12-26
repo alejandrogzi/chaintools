@@ -29,7 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `table::{TableReader, NetLayerReader, AlignedSegmentIter}` for library users,
   which give chains and alignments with bases at places of the reference without
   files in between, `cut_chain`, and with the feature `sequence` the modules
-  `seq::genome` and `seq::align`.
+  `seq::genome` and `seq::align`. `AlignedSegmentIter::next_into` fills the same
+  buffers again and `with_scoring(false)` leaves the scores out.
 - **`convert --to paf`** — chains as PAF lines with `AS:i:`, `cg:Z:` and `ci:i:`.
   `--left-align canonical` puts gaps where `paffy left_align --canonical` does.
 - **Options for `convert --to maf`** — `--reference-prefix`, `--query-prefix`,

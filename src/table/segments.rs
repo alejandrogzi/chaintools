@@ -122,7 +122,10 @@ pub struct PlacedSet {
 }
 
 /// An alignment without a gap on both sides at once: a block of a MAF file.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// An empty one, `AlignedSegment::default()`, is a buffer for
+/// [`AlignedSegmentIter::next_into`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AlignedSegment {
     /// The number of the chain in its file; in the net layer that of the part.
     pub chain: u32,
@@ -130,7 +133,8 @@ pub struct AlignedSegment {
     pub chain_id: u64,
     pub chain_score: i64,
     /// The score of this alignment: HOXD70, 400 to open a gap and 30 for each base
-    /// in it, as `netToAxt` has it.
+    /// in it, as `netToAxt` has it. It is 0 without
+    /// [scoring](AlignedSegmentIter::with_scoring).
     pub score: i64,
     pub reference_name: Vec<u8>,
     pub reference_size: u32,
@@ -147,19 +151,49 @@ pub struct AlignedSegment {
     pub net: Option<NetInfo>,
 }
 
+/// An [`AlignedSegment`] whose buffers are used again and again.
+pub type SegmentBuf = AlignedSegment;
+
 /// The alignments at some places, one after the other, sorted by the reference as
 /// `axtSort` does.
 ///
 /// [`TableReader::segments`](super::TableReader::segments) and
 /// [`NetLayerReader::segments`](super::NetLayerReader::segments) make it. The bases
 /// of a segment are read when it is its turn. After an error it ends.
+///
+/// As an iterator it gives each segment buffers of its own. [`next_into`] fills the
+/// same ones again, which spares the memory allocator, and [`with_scoring`] turns the
+/// scores off, which most programs do not need.
+///
+/// [`next_into`]: AlignedSegmentIter::next_into
+/// [`with_scoring`]: AlignedSegmentIter::with_scoring
+///
+/// # Examples
+///
+/// ```no_run
+/// # use std::path::Path;
+/// # use chaintools::seq::{align::Genomes, genome::Genome};
+/// use chaintools::table::{NetLayerReader, Place, SegmentBuf};
+///
+/// # let net = NetLayerReader::of_species(Path::new("store"), "mm39")?;
+/// # let (reference, query) = (Genome::open("hg38.2bit")?, Genome::open("mm39.2bit")?);
+/// # let genomes = Genomes { reference: &reference, query: &query };
+/// let place = Place { name: b"chr20".to_vec(), start: 0, end: 64_444_167 };
+/// let mut segments = net.segments(vec![place], genomes, None).with_scoring(false);
+/// let (mut segment, mut columns) = (SegmentBuf::default(), 0);
+/// while let Some(read) = segments.next_into(&mut segment) {
+///     read?;
+///     columns += segment.reference_row.len();
+/// }
+/// # Ok::<(), chaintools::ChainError>(())
+/// ```
 pub struct AlignedSegmentIter<'a> {
     genomes: Genomes<'a>,
     sets: SegmentSets<'a>,
     set: PlacedSet,
     next: usize,
     bases: Bases,
-    scoring: Scoring,
+    scoring: Option<Scoring>,
 }
 
 impl<'a> AlignedSegmentIter<'a> {
@@ -175,40 +209,20 @@ impl<'a> AlignedSegmentIter<'a> {
             set: PlacedSet::default(),
             next: 0,
             bases: Bases::default(),
-            scoring: Scoring::hoxd70(),
+            scoring: Some(Scoring::hoxd70()),
         }
     }
 
-    fn read(&mut self, n: usize) -> Result<AlignedSegment, ChainError> {
-        let segments = &self.set.segments;
-        let aligned = segments.bases(n, self.genomes, &mut self.bases)?;
-        let (mut reference_row, mut query_row) = (Vec::new(), Vec::new());
-        aligned.rows(&mut reference_row, &mut query_row);
-        let (number, chain, segment) = segments.get(n);
-        let (number, net) = self.set.chains[number];
-        Ok(AlignedSegment {
-            chain: number,
-            chain_id: chain.id,
-            chain_score: chain.score,
-            score: aligned.score(&self.scoring),
-            reference_name: chain.reference_name.clone(),
-            reference_size: chain.reference_size,
-            reference: segment.reference.clone(),
-            query_name: chain.query_name.clone(),
-            query_size: chain.query_size,
-            query_strand: chain.query_strand,
-            query: segment.query.clone(),
-            reference_row,
-            query_row,
-            net,
-        })
+    /// Whether each segment gets its score, as it does unless this is called.
+    pub fn with_scoring(mut self, scoring: bool) -> Self {
+        self.scoring = scoring.then(Scoring::hoxd70);
+        self
     }
-}
 
-impl Iterator for AlignedSegmentIter<'_> {
-    type Item = Result<AlignedSegment, ChainError>;
-
-    fn next(&mut self) -> Option<Self::Item> {
+    /// Puts the next segment into `segment`: all that [`next`](Iterator::next) would
+    /// give, without new memory once the buffers are long enough. What was there is
+    /// gone, also at the end and after an error.
+    pub fn next_into(&mut self, segment: &mut SegmentBuf) -> Option<Result<(), ChainError>> {
         while self.next == self.set.segments.len() {
             self.next = 0;
             // The blocks of the last places are not needed any more.
@@ -218,7 +232,7 @@ impl Iterator for AlignedSegmentIter<'_> {
                 Err(error) => return Some(Err(error)),
             }
         }
-        let read = self.read(self.next);
+        let read = self.read(self.next, segment);
         self.next += 1;
         if read.is_err() {
             self.set = PlacedSet::default();
@@ -226,6 +240,38 @@ impl Iterator for AlignedSegmentIter<'_> {
             self.sets.next = self.sets.places.len();
         }
         Some(read)
+    }
+
+    fn read(&mut self, n: usize, into: &mut SegmentBuf) -> Result<(), ChainError> {
+        let segments = &self.set.segments;
+        let aligned = segments.bases(n, self.genomes, &mut self.bases)?;
+        aligned.rows(&mut into.reference_row, &mut into.query_row);
+        into.score = match &self.scoring {
+            Some(scoring) => aligned.score(scoring),
+            None => 0,
+        };
+        let (number, chain, segment) = segments.get(n);
+        (into.chain, into.net) = self.set.chains[number];
+        into.chain_id = chain.id;
+        into.chain_score = chain.score;
+        into.reference_name.clone_from(&chain.reference_name);
+        into.reference_size = chain.reference_size;
+        into.reference = segment.reference.clone();
+        into.query_name.clone_from(&chain.query_name);
+        into.query_size = chain.query_size;
+        into.query_strand = chain.query_strand;
+        into.query = segment.query.clone();
+        Ok(())
+    }
+}
+
+impl Iterator for AlignedSegmentIter<'_> {
+    type Item = Result<AlignedSegment, ChainError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let mut segment = AlignedSegment::default();
+        let read = self.next_into(&mut segment)?;
+        Some(read.map(|()| segment))
     }
 }
 

@@ -64,7 +64,7 @@ pub use net::{Layer, NetInfo, NetInfos, SynClass, read_net_info};
 pub use read::{Chains, Column, Group, Lists, Table};
 pub use reader::{NetLayerReader, TableReader};
 #[cfg(feature = "sequence")]
-pub use segments::{AlignedSegment, AlignedSegmentIter, PlacedSet, SegmentSets};
+pub use segments::{AlignedSegment, AlignedSegmentIter, PlacedSet, SegmentBuf, SegmentSets};
 pub use store::{Store, layer_file, species_file};
 pub use write::{Part, Writer};
 
