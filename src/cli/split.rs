@@ -5,6 +5,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, Read, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chaintools::io::pack::Format;
@@ -782,14 +783,17 @@ fn copy_with_buffer<R: Read, W: Write>(reader: &mut R, writer: &mut W) -> Result
 
 /// Creates a temporary path.
 fn create_temp_path(prefix: &str) -> Result<PathBuf, CliError> {
+    // Two threads can ask at the same time, and then the clock says the same to both.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     let dir = std::env::temp_dir();
-    for attempt in 0..1024u64 {
+    for _ in 0..1024 {
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
         let path = dir.join(format!(
-            ".chaintools-split-{prefix}-{}-{nonce}-{attempt}.tmp",
+            ".chaintools-split-{prefix}-{}-{nonce}-{number}.tmp",
             std::process::id()
         ));
         if !path.exists() {
