@@ -157,6 +157,80 @@ fn files_of_other_programs_and_damaged_ones() {
     assert_eq!(some, text[..10]);
 }
 
+/// A frame that readers skip says that a seek table has to come: without the table the file is cut
+/// off, however long the frames are and whether or not they say it. Files without that frame, and
+/// several files put together, are whole.
+#[test]
+fn a_file_that_promises_a_seek_table_has_it() {
+    const MORE: &[u8] = b"\x5D\x2A\x4D\x18\x04\0\0\0more";
+    let long = text((32 << 20) + 5);
+    let (short, piece) = (&long[..70_000], &long[..PIECE]);
+    let sized = |text: &[u8]| zstd::bulk::compress(text, 1).unwrap();
+    let start = sized(short);
+    let packed = pack(short, Format::Zstd, 1, 1, 1 << 20);
+    let table = &packed[zstd::zstd_safe::find_frame_compressed_size(&packed).unwrap()..];
+    let skipped = [&[0x50, 0x2a, 0x4d, 0x18, 1, 0, 0, 0, 7], &start[..]].concat();
+    let whole = |parts: &[&[u8]], texts: &[&[u8]], what: &str| {
+        let read = unpack(parts.concat(), 3).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(read == texts.concat(), "{what}: another text");
+    };
+    let cut = |parts: &[&[u8]], what: &str| {
+        let read = unpack(parts.concat(), 4).map(|text| text.len());
+        let error = read.expect_err(what).to_string();
+        assert!(
+            error.starts_with("cut off: the block or table"),
+            "{what}: {error}"
+        );
+    };
+
+    cut(&[&start, MORE], "nothing behind the promise");
+    let ours = [&start, MORE, table].concat();
+    whole(&[&ours], &[short], "one frame");
+    for (what, next, text) in [
+        ("a short frame", sized(short), short),
+        (
+            "a frame without its length",
+            zstd::stream::encode_all(short, 1).unwrap(),
+            short,
+        ),
+        ("a long frame", sized(&long), &long[..]),
+    ] {
+        assert_eq!(
+            zstd::zstd_safe::get_frame_content_size(&next)
+                .unwrap()
+                .is_none(),
+            what == "a frame without its length"
+        );
+        cut(&[&start, MORE, &next], what);
+        cut(&[&start, MORE, &next, &start], what);
+        cut(&[&sized(piece), &next], what);
+        cut(&[&ours, &start, MORE, &next], what);
+        let ours = [&start, MORE, &next, table].concat();
+        whole(&[&ours], &[short, text], what);
+        whole(&[&ours, &next], &[short, text, text], what);
+        whole(&[&next, &ours], &[text, short, text], what);
+        whole(&[&ours, &ours], &[short, text, short, text], what);
+        whole(&[&ours, &packed, &next], &[short, text, short, text], what);
+        whole(&[&packed, &next, &ours], &[short, text, short, text], what);
+        // Of other programs.
+        whole(&[&next], &[text], what);
+        whole(&[&start, &next, &start], &[short, text, short], what);
+        whole(&[&next, &sized(piece)], &[text, piece], what);
+        whole(&[&skipped, &next, &skipped], &[short, text, short], what);
+        // Cut off within a frame, and with something else behind it.
+        for end in [1, next.len() / 2, next.len() - 1] {
+            assert!(
+                unpack([&start, &next[..end]].concat(), 4).is_err(),
+                "{what}: {end} bytes"
+            );
+        }
+        assert!(
+            unpack([&next[..], b"text"].concat(), 4).is_err(),
+            "{what}, then text"
+        );
+    }
+}
+
 #[test]
 fn an_error_of_the_file_is_told() {
     struct Full(usize);

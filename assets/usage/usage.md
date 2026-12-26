@@ -197,7 +197,9 @@ chaintools filter --chain in.chain --min-score 5000 --compress gzip > out.chain.
 - `--threads <N>` sets how many threads work on the chains and how many
   compress. The output does not depend on it.
 - Inputs are recognised by their first bytes, not by their names, also on
-  standard input. A damaged or cut-off file is an error.
+  standard input. A damaged or cut-off file is an error, also a zstd file that
+  is cut off between two frames, if its first frames say that a seek table has
+  to come.
 - If a command fails, the compressed output holds the text written so far and is
   then cut off, so that `gzip -t` and `zstd -t` refuse it.
 

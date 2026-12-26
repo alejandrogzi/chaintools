@@ -10,7 +10,9 @@
 //! The text is cut into pieces of [`PIECE`] bytes, and each is compressed for itself: into 16 BGZF
 //! blocks, or one zstd frame. So the pieces can be made and read on all threads, and the bytes of
 //! the file do not depend on their number. A zstd file ends with the seek table of zstd's
-//! "seekable format", which other readers skip.
+//! "seekable format", which other readers skip. A file is cut off, and that is an error, if it has
+//! no table although its first frame is a whole piece, or although a frame to skip with the word
+//! `more` says that a table has to come. Other zstd files need none.
 //!
 //! BGZF and gzip need the `gzip` feature, zstd the `zstd` feature. Without it, writing and reading
 //! such data is an error of the kind [`io::ErrorKind::Unsupported`].
@@ -61,6 +63,10 @@ const BGZF_END: [u8; 28] = [
 
 /// The last bytes of zstd's seekable format.
 const SEEKABLE: [u8; 4] = 0x8F92_EAB1u32.to_le_bytes();
+/// A frame that readers skip, with the word `more`. Programs whose frames have any length put it
+/// behind the first of them: it says that a seek table has to come, so that a file that is cut
+/// off between two frames is known. [`Packer`] needs none, its first frame has [`PIECE`] bytes.
+const TABLE_COMES: [u8; 12] = *b"\x5D\x2A\x4D\x18\x04\0\0\0more";
 
 /// How a file is compressed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -661,23 +667,29 @@ impl Feed {
         if more { Ok(()) } else { Err(ended()) }
     }
 
-    fn all(&mut self, mut from: impl Read, format: Format) -> io::Result<()> {
+    fn all(&mut self, from: impl Read, format: Format) -> io::Result<()> {
         const STEP: usize = 1 << 20;
         /// Text of a zstd frame that is unpacked at once; a longer one, or one that does not say
         /// how long it is, is read as it comes, on one thread.
         const LONGEST: u64 = 1 << 25;
+        let mut from = io::BufReader::with_capacity(1 << 17, from);
+        // What is held before `cut` was given on.
         let mut held: Vec<u8> = Vec::new();
+        let mut cut = 0;
+        let mut enough = false;
         let mut ended = false;
         // Whether a file of ours ends here: the empty BGZF block, or the seek table of frames as
-        // [`Packer`] makes them.
+        // [`Packer`] makes them or behind [`TABLE_COMES`].
         let mut closed = format == Format::Zstd;
         let mut first = true;
         loop {
-            if !ended {
+            if !ended && !enough {
+                held.drain(..std::mem::take(&mut cut));
                 ended = from.by_ref().take(STEP as u64).read_to_end(&mut held)? == 0;
             }
+            enough = false;
             // As many whole blocks or frames as are there.
-            let (mut start, mut cut, mut text) = (0, 0, 0);
+            let (mut start, mut text) = (cut, 0);
             let mut other = false;
             while cut < held.len() {
                 let rest = &held[cut..];
@@ -709,6 +721,7 @@ impl Feed {
                 };
                 match format {
                     Format::Zstd if size == PIECE && first => closed = false,
+                    Format::Zstd if rest[..length] == TABLE_COMES => closed = false,
                     Format::Zstd => closed |= rest[..length].ends_with(&SEEKABLE),
                     _ => closed = rest[..length] == BGZF_END,
                 }
@@ -725,8 +738,7 @@ impl Feed {
                 let piece = held[start..cut].to_vec();
                 self.give(text, |feed| feed.work.send((feed.n, text, piece)).is_ok())?;
             }
-            held.drain(..cut);
-            if held.is_empty() && ended {
+            if cut == held.len() && ended {
                 let cut_off = || {
                     io::Error::new(
                         io::ErrorKind::UnexpectedEof,
@@ -735,17 +747,29 @@ impl Feed {
                 };
                 return if closed { Ok(()) } else { Err(cut_off()) };
             }
-            if other || ended || (format == Format::Zstd && held.len() as u64 > LONGEST) {
-                // Not in small blocks from here on, or cut off: the usual readers, which also say what is wrong.
-                let rest = io::Cursor::new(held).chain(from);
-                return match format {
+            if other || ended || (format == Format::Zstd && held.len() - cut > LONGEST as usize) {
+                // Not in small blocks or frames, or cut off: the usual readers, which also say what
+                // is wrong.
+                match format {
                     #[cfg(feature = "gzip")]
-                    Format::Bgzf => self.stream(flate2::read::MultiGzDecoder::new(rest)),
+                    Format::Bgzf => {
+                        held.drain(..cut);
+                        let rest = io::Cursor::new(held).chain(from);
+                        return self.stream(flate2::read::MultiGzDecoder::new(rest));
+                    }
                     #[cfg(feature = "zstd")]
-                    Format::Zstd => self.stream(zstd::stream::read::Decoder::new(rest)?),
+                    Format::Zstd => {
+                        // Only this frame: those behind it can be short again, and say whether
+                        // the file is whole.
+                        let mut rest = io::Cursor::new(&held[cut..]).chain(&mut from);
+                        let frame = zstd::stream::read::Decoder::with_buffer(&mut rest)?;
+                        self.stream(frame.single_frame())?;
+                        cut += rest.get_ref().0.position() as usize;
+                        (first, enough) = (false, true);
+                    }
                     #[allow(unreachable_patterns)]
-                    _ => Err(missing(format)),
-                };
+                    _ => return Err(missing(format)),
+                }
             }
         }
     }

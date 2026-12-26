@@ -73,7 +73,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   BED files, annotations and FASTA files are read whatever their names are, also
   from standard input, and BGZF and zstd on several threads. A damaged or cut-off
   file is an error. That includes a BGZF file without the empty block that ends
-  such files, which 0.0.14 read as far as it went.
+  such files, which 0.0.14 read as far as it went, and a zstd file without the
+  seek table that its first frames say has to come.
 - `zstd` feature, and for library users `io::pack` (compressing writer and
   reader), `io::storage::open_text`,
   `SharedBytes::from_path`, `io::writer::LineWriter`,
