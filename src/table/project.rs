@@ -549,3 +549,32 @@ impl Store {
         Projector::new(tables.zip(genomes))?.project_window(place, window)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_is_said_of_a_gap_if_the_fill_in_it_is_missing() {
+        let part = |reference, query, level, id| Span {
+            reference,
+            query,
+            level,
+            fill: (id, 500),
+        };
+        let upper = || {
+            let before = part((0, 10), (0, 10), 1, 7);
+            vec![before, part((90, 100), (40, 50), 1, 7)]
+        };
+        assert_eq!(gaps_with_fills(upper()), []);
+
+        let mut parts = upper();
+        parts.push(part((30, 60), (0, 30), 2, 8));
+        let gap = |start, end| Gap {
+            start,
+            end,
+            state: UNALIGNED,
+        };
+        assert_eq!(gaps_with_fills(parts), [gap(10, 30), gap(60, 90)]);
+    }
+}
