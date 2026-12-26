@@ -660,8 +660,8 @@ mod tests {
     }
 
     fn random_sequence(rng: &mut Rng, len: usize) -> Vec<u8> {
-        const UPPER: [u8; 5] = [b'A', b'C', b'G', b'T', b'N'];
-        const LOWER: [u8; 5] = [b'a', b'c', b'g', b't', b'n'];
+        const UPPER: [u8; 5] = *b"ACGTN";
+        const LOWER: [u8; 5] = *b"acgtn";
         (0..len)
             .map(|_| {
                 let base = (rng.below(5)) as usize;

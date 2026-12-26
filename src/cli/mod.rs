@@ -226,7 +226,7 @@ where
 
     log::info!(
         "chaintools [{}] v{}",
-        &cli.command,
+        cli.command,
         env!("CARGO_PKG_VERSION")
     );
     let start = std::time::Instant::now();

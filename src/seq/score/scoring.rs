@@ -17,7 +17,7 @@ use std::path::Path;
 use crate::model::error::ChainError;
 
 /// The four lowercase canonical bases, in kent's `trans` order.
-const TRANS: [u8; 4] = [b'a', b'c', b'g', b't'];
+const TRANS: [u8; 4] = *b"acgt";
 
 /// `256 x 256` integer score matrix indexed by raw sequence byte.
 ///
@@ -264,7 +264,7 @@ impl CompactMatrix {
 /// Mirrors kent's `propagateCase`: for each pair of bases, the lowercase value
 /// is copied to the upper/upper, upper/lower, and lower/upper combinations.
 fn propagate_case(m: &mut [[i32; 256]; 256]) {
-    let two_case: [[u8; 4]; 2] = [[b'a', b'c', b'g', b't'], [b'A', b'C', b'G', b'T']];
+    let two_case: [[u8; 4]; 2] = [*b"acgt", *b"ACGT"];
     for i1 in 0..2 {
         for i2 in 0..2 {
             if i1 == 0 && i2 == 0 {
