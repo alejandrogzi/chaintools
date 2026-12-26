@@ -493,9 +493,19 @@ fn places_cut_chains_over_tiles_the_same_in_files_and_tables() {
         assert!(text == dir.done(&format!("{args} in.chain"), None));
         text
     };
-    let whole = run("chr1\t130000\t140000\n");
-    assert!(whole == run("chr1\t131072\t140000\nchr1\t130000\t131072\n"));
-    assert!(whole != run("chr1\t131073\t140000\nchr1\t130000\t131072\n"));
+    // In the middle of a block, so that every wrong cut shows.
+    let long = all.iter().find(|chain| chain.blocks[0].size > 100).unwrap();
+    let name = str::from_utf8(&long.reference_name).unwrap();
+    let start = long.reference_start;
+    let (middle, end) = (start + 50, start + 100);
+    let whole = run(&format!("{name}\t{start}\t{end}\n"));
+    let two = |from: u32| {
+        run(&format!(
+            "{name}\t{from}\t{end}\n{name}\t{start}\t{middle}\n"
+        ))
+    };
+    assert!(whole == two(middle));
+    assert!(whole != two(middle + 1));
 
     // Many places at once are joined, and come in the order of the reference.
     let bed: String = places
