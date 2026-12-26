@@ -91,7 +91,7 @@ pub struct AlignArgs {
 
     #[arg(
         long = "kent-compat",
-        help = "For maf: write what `netToAxt | axtSort | axtToMaf` write. Stands for --max-gap 100 --score-blocks --sort-reference and their layout. The chains have to be those of the net layer or of `netools subset --split-on-insert`."
+        help = "For maf: write what `netToAxt | axtSort | axtToMaf` write. Stands for --max-gap 100 --score-blocks --sort-reference and their layout. The chains have to be those of the net layer or of `netools subset --split-on-insert`; from such a chain file the lines of the net that start with `#` are missing."
     )]
     pub(super) kent_compat: bool,
 

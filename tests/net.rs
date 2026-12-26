@@ -167,7 +167,15 @@ fn alignments_with_the_same_start_are_in_the_order_of_axtsort() {
             (fields.nth(1).unwrap(), fields.next().unwrap())
         })
         .collect();
-    assert_eq!(starts.len(), 50);
+    assert_eq!(starts.len(), 55);
+    // Between two cuts there can be bases of one side alone.
+    let sizes = [
+        " 712 4 + 1000 AAGA\n",
+        " 48 0 - 3000 ----\n",
+        " 725 0 + 1000 ---\n",
+    ];
+    let text = String::from_utf8_lossy(&wanted);
+    assert!(sizes.iter().all(|row| text.contains(row)));
     assert!(starts.windows(2).filter(|two| two[0] == two[1]).count() >= 10);
     dir.done("convert --to table -c ties.chain -o ties.parquet", None);
     for input in ["ties.chain", "ties.parquet"] {
@@ -1133,7 +1141,7 @@ fn an_output_is_never_an_input() {
     dir.done("sort -S query -c in.chain -o in.chain", None);
     assert!(sorted.len() > 1000 && fs::read(dir.0.join("in.chain")).unwrap() == sorted);
     if cfg!(unix) {
-        dir.done("swap -c in.chain -o /dev/null", None);
+        dir.done("filter -c /dev/null -o /dev/null", None);
         assert!(dir.done("filter -c in.chain -o /dev/stdout", None) == sorted);
     }
 }

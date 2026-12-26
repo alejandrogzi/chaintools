@@ -87,7 +87,8 @@ pub struct NetInfo {
     /// 1 for a fill at the top of the net, 2 for one in a gap of that, and so on.
     pub net_level: u16,
     pub syn_class: SynClass,
-    /// Whether it is also in the reciprocal best net; `None` if nobody has looked.
+    /// Whether all its blocks lie in the ranges of fills of the same chain in the
+    /// reciprocal best net; `None` if nobody has looked.
     pub is_rbest: Option<bool>,
     /// The score of the whole fill, of which this can be a part.
     pub fill_score: i64,

@@ -127,6 +127,26 @@ a score=-123.000000
 s ref.chr2  593 1 + 1000 A
 s qry.chr1 1818 1 + 3000 T
 
+a score=-201.000000
+s ref.chr2 700 5 + 1000 cgaga
+s qry.chr1  40 5 - 3000 TCGGC
+
+a score=-520.000000
+s ref.chr2 712 4 + 1000 AAGA
+s qry.chr1  48 0 - 3000 ----
+
+a score=-73.000000
+s ref.chr2 718 6 + 1000 GCGGAG
+s qry.chr1  50 6 - 3000 GAGCAC
+
+a score=-490.000000
+s ref.chr2 725 0 + 1000 ---
+s qry.chr1  57 3 - 3000 ACG
+
+a score=-351.000000
+s ref.chr2 726 3 + 1000 CGA
+s qry.chr1  61 3 - 3000 ATT
+
 a score=-145.000000
 s ref.chrUn_x 543 2 + 3000 TA
 s qry.qC      130 2 -  300 GG

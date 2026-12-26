@@ -142,7 +142,7 @@ With `--layer net` the views show the [parts of chains that a net uses](convert.
 |:---|:---|
 | `net_level` | 1 at the top of the net, 2 in a gap of that, and so on |
 | `syn_class`, `net_type` | Type of the fill in the net, as a number and as a word: `top`, `syn`, `inv`, `nonSyn` |
-| `is_rbest` | Whether the part is in the reciprocal best net too; NULL if that is not known |
+| `is_rbest` | Whether all blocks of the part lie in the ranges of fills of the same chain in the reciprocal best net; NULL if that is not known. This is [almost, not exactly](convert.md#the-net-layer), what the reciprocal best chains hold |
 | `fill_score` | Score of the whole fill |
 
 DuckDB does not know the checksums of a table, so `sql` reads all tables that it asks once and compares them first. A damaged table is an error. For many questions to large tables on a slow disk, `--no-verify` leaves this out.

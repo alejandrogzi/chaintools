@@ -44,7 +44,7 @@
 //! |---|---|
 //! | `net_level` | 1 at the top of the net, 2 in a gap of that, and so on |
 //! | `syn_class` | type of the fill: 1 top, 2 syn, 3 inv, 4 nonSyn; 0 if the net has none |
-//! | `is_rbest` | whether the part is in the reciprocal best net too; null if that is not known |
+//! | `is_rbest` | whether all blocks of the part lie in the ranges of fills of the same chain in the reciprocal best net; null if that is not known |
 //! | `fill_score` | score of the whole fill, while `score` is that of the part |
 //!
 //! `id` is that of the chain, so several parts can have the same. No two parts share
