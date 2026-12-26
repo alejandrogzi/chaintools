@@ -630,6 +630,10 @@ fn wrong_input_is_an_error_and_leaves_no_table() {
             "query -s store --species a,x -r chr1:1-5",
             "no species \"x\"",
         ),
+        (
+            "query -s store --species a/../sp=b -r chr1:1-5",
+            "no species \"a/../sp=b\"",
+        ),
         ("query -s store --species a,a -r chr1:1-5", "twice"),
         ("query -s store --species a", "--region or --bed"),
         ("query -s in.chain -r chr1:1-5", "chain table in.chain"),

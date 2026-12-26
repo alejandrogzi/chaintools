@@ -51,6 +51,7 @@
 //! a base of the reference; the [`Writer`] checks it.
 
 mod ask;
+mod footer;
 mod net;
 #[cfg(feature = "sequence")]
 mod project;

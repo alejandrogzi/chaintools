@@ -3,6 +3,8 @@
 
 //! A folder with a table for each species.
 
+use std::fs::File;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
@@ -41,6 +43,14 @@ pub fn layer_file(store: &Path, species: &str, layer: Layer) -> Result<PathBuf, 
     Ok(store.join(format!("{PREFIX}{species}")).join(layer.file()))
 }
 
+fn no_species(path: &Path, layer: Layer, name: &str) -> ChainError {
+    let with = match layer {
+        Layer::Chains => "",
+        Layer::Net => " with a net layer",
+    };
+    table_error(path, format!("it has no species {name:?}{with}"))
+}
+
 impl Store {
     /// Opens the store at `path`, or the table of one species if it is a file.
     ///
@@ -55,11 +65,16 @@ impl Store {
         layer: Layer,
         only: Option<&[String]>,
     ) -> Result<Self, ChainError> {
-        let files = Self::layer_files(path, layer, only)?;
-        let species: Vec<(String, Table)> = files
+        // To look first whether a file is there would take as long as to open it.
+        let files = Self::places(path, layer, only)?;
+        let species: Vec<Option<(String, Table)>> = files
             .into_par_iter()
             .map(|(name, file)| {
-                let table = Table::open(&file)?;
+                let table = match File::open(&file) {
+                    Ok(open) => Table::of_file(&file, open)?,
+                    Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+                    Err(error) => return Err(table_error(&file, error)),
+                };
                 if table.layer() != layer {
                     let reason = format!(
                         "it is of the layer `{}`, not `{layer}`: choose it with --layer",
@@ -67,10 +82,14 @@ impl Store {
                     );
                     return Err(table_error(&file, reason));
                 }
-                Ok((name, table))
+                Ok(Some((name, table)))
             })
             .collect::<Result<_, ChainError>>()?;
-        let store = Store { species };
+        let found: Vec<bool> = species.iter().map(Option::is_some).collect();
+        Self::is_complete(path, layer, only, &found)?;
+        let store = Store {
+            species: species.into_iter().flatten().collect(),
+        };
         store.same_reference(path)?;
         Ok(store)
     }
@@ -89,55 +108,88 @@ impl Store {
         layer: Layer,
         only: Option<&[String]>,
     ) -> Result<Vec<(String, PathBuf)>, ChainError> {
-        let mut files = Vec::new();
-        if path.is_file() {
-            // `sp=mm39/chains.parquet` or `mm39.parquet`
+        let mut files = Self::places(path, layer, only)?;
+        let found: Vec<bool> = files.par_iter().map(|(_, file)| file.is_file()).collect();
+        Self::is_complete(path, layer, only, &found)?;
+        let mut found = found.into_iter();
+        files.retain(|_| found.next() == Some(true));
+        Ok(files)
+    }
+
+    /// The names of all species that have a folder in the store at `path`, in their
+    /// order. Not each has to have every layer.
+    pub fn names(path: &Path) -> Result<Vec<String>, ChainError> {
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(path).map_err(|error| table_error(path, error))? {
+            let name = entry?.file_name();
+            let name = name.to_str().and_then(|name| name.strip_prefix(PREFIX));
+            names.extend(name.map(str::to_owned));
+        }
+        names.sort_unstable();
+        Ok(names)
+    }
+
+    /// Species and where the files of a layer have to be, if they have it.
+    fn places(
+        path: &Path,
+        layer: Layer,
+        only: Option<&[String]>,
+    ) -> Result<Vec<(String, PathBuf)>, ChainError> {
+        // `sp=mm39/chains.parquet` or `mm39.parquet`
+        let alone = path.is_file().then(|| {
             let folder = path.parent().and_then(Path::file_name);
             let folder = folder.and_then(|name| name.to_str()?.strip_prefix(PREFIX));
             let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-            let name = folder.map_or_else(|| stem.into_owned(), str::to_owned);
-            files.push((name, path.to_owned()));
-        } else {
-            let entries = std::fs::read_dir(path).map_err(|error| table_error(path, error))?;
-            for entry in entries {
-                let name = entry?.file_name();
-                if let Some(name) = name.to_str().and_then(|name| name.strip_prefix(PREFIX)) {
-                    let file = path.join(format!("{PREFIX}{name}")).join(layer.file());
-                    if file.is_file() {
-                        files.push((name.to_owned(), file));
-                    }
-                }
+            folder.map_or_else(|| stem.into_owned(), str::to_owned)
+        });
+        let names = match (only, &alone) {
+            (Some(only), _) => only.to_vec(),
+            (None, Some(name)) => vec![name.clone()],
+            (None, None) => Self::names(path)?,
+        };
+        let mut files = Vec::with_capacity(names.len());
+        for (n, name) in names.iter().enumerate() {
+            let is_other = alone.as_ref().is_some_and(|alone| alone != name);
+            if is_other || name.contains(std::path::is_separator) {
+                return Err(no_species(path, layer, name));
             }
-            files.sort();
-        }
-        if let Some(only) = only {
-            let mut some = Vec::with_capacity(only.len());
-            for wanted in only {
-                let Some(found) = files.iter().find(|(name, _)| name == wanted) else {
-                    let mut reason = format!("it has no species {wanted:?}");
-                    if layer == Layer::Net {
-                        reason.push_str(" with a net layer");
-                    }
-                    return Err(table_error(path, reason));
-                };
-                if some.contains(found) {
-                    return Err(table_error(path, format!("{wanted:?} is asked for twice")));
-                }
-                some.push(found.clone());
+            if only.is_some() && names[..n].contains(name) {
+                return Err(table_error(path, format!("{name:?} is asked for twice")));
             }
-            files = some;
-        }
-        if files.is_empty() {
-            let reason = match layer {
-                Layer::Chains => "it has no species. `chaintools convert --to table` adds them",
-                Layer::Net => {
-                    "it has no species with a net layer. \
-                     `chaintools convert --to table --layer net` adds it"
-                }
+            let file = match alone {
+                Some(_) => path.to_owned(),
+                None => path.join(format!("{PREFIX}{name}")).join(layer.file()),
             };
-            return Err(table_error(path, reason));
+            files.push((name.clone(), file));
         }
         Ok(files)
+    }
+
+    /// Fails if a species that was asked for was not found, or none at all.
+    fn is_complete(
+        path: &Path,
+        layer: Layer,
+        only: Option<&[String]>,
+        found: &[bool],
+    ) -> Result<(), ChainError> {
+        if let Some(missing) = found.iter().position(|found| !found)
+            && let Some(only) = only
+        {
+            // An error if there is no store.
+            Self::names(path)?;
+            return Err(no_species(path, layer, &only[missing]));
+        }
+        if found.contains(&true) {
+            return Ok(());
+        }
+        let reason = match layer {
+            Layer::Chains => "it has no species. `chaintools convert --to table` adds them",
+            Layer::Net => {
+                "it has no species with a net layer. \
+                 `chaintools convert --to table --layer net` adds it"
+            }
+        };
+        Err(table_error(path, reason))
     }
 
     /// Tables against different references give no common answers. This compares

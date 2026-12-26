@@ -79,19 +79,16 @@ impl<'a> Places<'a> {
 
     /// Whether a group of rows can have something for any place.
     pub(super) fn may_be_in(&self, group: &Group) -> bool {
-        let Some((low, high)) = group.names().filter(|(low, high)| low <= high) else {
+        let Some((first, last)) = group.names().filter(|(first, last)| first <= last) else {
             return true;
         };
-        let names = (Bound::Included(low), Bound::Included(high));
+        let names = (Bound::Included(first), Bound::Included(last));
         let mut between = self.pieces.range::<[u8], _>(names);
-        match group.tile_span() {
-            // With several sequences the lowest tile is that of any of them.
-            Some((first, last)) if low == high => between.any(|(_, pieces)| {
-                let next = pieces.partition_point(|piece| piece.tile < first);
-                pieces.get(next).is_some_and(|piece| piece.tile <= last)
-            }),
-            _ => between.next().is_some(),
-        }
+        between.any(|(name, pieces)| {
+            let (low, high) = group.tiles_of(name);
+            let next = pieces.partition_point(|piece| piece.tile < low);
+            pieces.get(next).is_some_and(|piece| piece.tile <= high)
+        })
     }
 
     /// The rows of a group that are in tiles with pieces: as ranges, and for each
@@ -258,6 +255,8 @@ struct Found {
 impl Found {
     fn of(group: &Group, places: &Places, stretches: bool) -> Result<Self, ChainError> {
         let mut found = Found::default();
+        let ahead = group.ahead(Column::RName, Column::QStrand)?;
+        let group = &group.with(&ahead);
         let (ranges, pieces) = places.rows(group)?;
         if ranges.is_empty() {
             return Ok(found);
@@ -539,6 +538,8 @@ impl Store {
         for (_, table) in &self.species {
             let mut any = false;
             for group in table.groups().filter(|group| sorted.may_be_in(group)) {
+                let ahead = group.ahead(Column::RName, Column::RStart)?;
+                let group = group.with(&ahead);
                 let (ranges, pieces) = sorted.rows(&group)?;
                 if ranges.is_empty() {
                     continue;

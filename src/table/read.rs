@@ -10,16 +10,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 use parquet::column::reader::ColumnReaderImpl;
 use parquet::data_type::{BoolType, ByteArray, ByteArrayType, DataType, Int32Type, Int64Type};
-use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader, RowGroupMetaData};
+use parquet::errors::ParquetError;
+use parquet::file::metadata::ParquetMetaDataReader;
 use parquet::file::reader::{ChunkReader, Length};
 use parquet::file::serialized_reader::SerializedPageReader;
-use parquet::file::statistics::Statistics;
 use parquet::schema::types::SchemaDescriptor;
 use rayon::prelude::*;
 
+use super::footer::{Footer, GroupOf};
 use super::{
     COMMENTS_KEY, FOOTER_KEY, LAYER_KEY, Layer, NET_COMMENTS_KEY, NetInfo, Place, Places, SUMS_KEY,
     SynClass, VERSION, VERSION_KEY, at, damaged, footer_sum, schema, table_error, tile_of,
@@ -65,10 +66,102 @@ pub struct Table {
     file: File,
     /// Its length and the time of its last change, before anything was read.
     stamp: Stamp,
-    metadata: ParquetMetaData,
+    footer: Footer,
     layer: Layer,
+    /// The comment lines of the chains, each after the number of chains before it, and
+    /// those of the net.
+    comments: String,
+    net_comments: String,
     /// The checksums of the comments and of each column of each group.
     sums: Vec<u32>,
+}
+
+/// What a footer says, its layer, and the checksums in it. `None` if it is not one that
+/// this version of the format has, or is not as it was written: the checksums of the
+/// columns say nothing of what it tells about places, by which groups are skipped.
+fn known(bytes: &[u8], end: u64) -> Option<(Footer, Layer, Vec<u32>)> {
+    let (at, sum) = footer_sum(bytes)?;
+    if !bytes[at..].starts_with(sum.as_bytes()) {
+        return None;
+    }
+    let mut footer = Footer::read(bytes, end)?;
+    let layer = layer_of(footer.value(LAYER_KEY)).ok()?;
+    let columns = last_column(layer) as usize + 1;
+    let sums = footer.take(SUMS_KEY)?;
+    let sums = sums.as_bytes().chunks(8);
+    let sums = sums.map(|sum| u32::from_str_radix(str::from_utf8(sum).ok()?, 16).ok());
+    let sums: Vec<u32> = sums.collect::<Option<_>>()?;
+    let comments = footer.value(COMMENTS_KEY).unwrap_or_default();
+    let is_right = footer.value(VERSION_KEY) == Some(VERSION)
+        && (footer.columns == columns || footer.groups.is_empty())
+        && sums.len() == 1 + footer.groups.len() * columns
+        && sums[0] == crc32fast::hash(comments.as_bytes());
+    is_right.then_some((footer, layer, sums))
+}
+
+/// The layer with this value of its key.
+fn layer_of(value: Option<&str>) -> Result<Layer, &str> {
+    match value {
+        None => Ok(Layer::Chains),
+        Some("net") => Ok(Layer::Net),
+        Some(other) => Err(other),
+    }
+}
+
+fn last_column(layer: Layer) -> Column {
+    match layer {
+        Layer::Chains => Column::Dq,
+        Layer::Net => Column::FillScore,
+    }
+}
+
+/// The error for a footer that is not [`known`].
+fn what_is_wrong(path: &Path, footer: &[u8]) -> ChainError {
+    let metadata = match ParquetMetaDataReader::decode_metadata(footer) {
+        Ok(metadata) => metadata,
+        Err(error) => return table_error(path, error),
+    };
+    let metadata = metadata.file_metadata();
+    let value = |key: &str| {
+        let mut pairs = metadata.key_value_metadata()?.iter();
+        pairs.find(|pair| pair.key == key)?.value.as_deref()
+    };
+    match value(VERSION_KEY) {
+        Some(VERSION) => {}
+        Some(other) => {
+            let reason = format!("version {other} of the format, this program reads {VERSION}");
+            return table_error(path, reason);
+        }
+        None => return table_error(path, "not written by chaintools"),
+    }
+    if value(FOOTER_KEY).is_none() {
+        let reason = "its metadata has no checksum: write the table again from its chains";
+        return table_error(path, reason);
+    }
+    let layer = match layer_of(value(LAYER_KEY)) {
+        Ok(layer) => layer,
+        Err(other) => {
+            let reason = format!("this program does not know the layer {other:?}");
+            return table_error(path, reason);
+        }
+    };
+    // Another program can have written it again, with other types.
+    let is = metadata.schema_descr().columns();
+    let same = schema(layer).is_ok_and(|wanted| {
+        let wanted = SchemaDescriptor::new(wanted);
+        let mut both = is.iter().zip(wanted.columns());
+        is.len() == wanted.num_columns()
+            && both.all(|(is, wanted)| {
+                is.path() == wanted.path()
+                    && is.physical_type() == wanted.physical_type()
+                    && is.max_def_level() == wanted.max_def_level()
+                    && is.max_rep_level() == wanted.max_rep_level()
+            })
+    });
+    if !same {
+        return table_error(path, "its columns are not those of a table");
+    }
+    damaged(path)
 }
 
 /// What is different after someone wrote into a file.
@@ -121,119 +214,44 @@ impl Lists {
 impl Table {
     /// Opens a table and reads what is in it, not yet the rows.
     pub fn open(path: &Path) -> Result<Self, ChainError> {
-        let error = at(path);
         let file = File::open(path).map_err(|error| table_error(path, error))?;
+        Self::of_file(path, file)
+    }
+
+    /// The table in a file that is at `path`.
+    pub(super) fn of_file(path: &Path, file: File) -> Result<Self, ChainError> {
         let stamp = stamp(&file).map_err(|error| table_error(path, error))?;
-        let metadata = ParquetMetaDataReader::new()
-            .parse_and_finish(&Whole(&file))
-            .map_err(&error)?;
-        let mut table = Table {
+        let (footer, end) = read_footer(&file, stamp.0).map_err(at(path))?;
+        let Some((mut footer, layer, sums)) = known(&footer, end) else {
+            return Err(what_is_wrong(path, &footer));
+        };
+        let mut text = |key| footer.take(key).unwrap_or_default();
+        Ok(Table {
             path: path.to_owned(),
             file,
             stamp,
-            metadata,
-            layer: Layer::Chains,
-            sums: Vec::new(),
-        };
-        match table.value(VERSION_KEY) {
-            Some(VERSION) => {}
-            Some(other) => {
-                let reason = format!("version {other} of the format, this program reads {VERSION}");
-                return Err(table_error(path, reason));
-            }
-            None => return Err(table_error(path, "not written by chaintools")),
-        }
-        if table.value(FOOTER_KEY).is_none() {
-            let reason = "its metadata has no checksum: write the table again from its chains";
-            return Err(table_error(path, reason));
-        }
-        table.layer = match table.value(LAYER_KEY) {
-            None => Layer::Chains,
-            Some("net") => Layer::Net,
-            Some(other) => {
-                let reason = format!("this program does not know the layer {other:?}");
-                return Err(table_error(path, reason));
-            }
-        };
-        // Another program can have written it again, with other types.
-        let wanted = SchemaDescriptor::new(schema(table.layer).map_err(&error)?);
-        let columns = table.metadata.file_metadata().schema_descr();
-        let same = columns.num_columns() == wanted.num_columns()
-            && columns
-                .columns()
-                .iter()
-                .zip(wanted.columns())
-                .all(|(is, wanted)| {
-                    is.path() == wanted.path()
-                        && is.physical_type() == wanted.physical_type()
-                        && is.max_def_level() == wanted.max_def_level()
-                        && is.max_rep_level() == wanted.max_rep_level()
-                });
-        if !same {
-            return Err(table_error(path, "its columns are not those of a table"));
-        }
-        let sums = table.value(SUMS_KEY).unwrap_or_default().as_bytes();
-        let sums = sums.chunks(8).map(|sum| {
-            let sum = std::str::from_utf8(sum).ok()?;
-            u32::from_str_radix(sum, 16).ok()
-        });
-        table.sums = sums.collect::<Option<_>>().unwrap_or_default();
-        if !table.is_sound() {
-            return Err(damaged(path));
-        }
-        Ok(table)
-    }
-
-    /// Whether the numbers of rows and the places of the columns can be right.
-    fn is_sound(&self) -> bool {
-        let length = Whole(&self.file).len();
-        let groups = self.metadata.row_groups();
-        let rows = groups.iter().try_fold(0i64, |sum, group| {
-            let sound = group.columns().iter().all(|column| {
-                let start = column.dictionary_page_offset();
-                let start = start.unwrap_or(column.data_page_offset());
-                let end = start.checked_add(column.compressed_size());
-                start >= 0
-                    && end.is_some_and(|end| start <= end && end as u64 <= length)
-                    && column.num_values() >= group.num_rows()
-            });
-            let rows = group.num_rows();
-            (sound && rows >= 0).then(|| sum.checked_add(rows))?
-        });
-        let file = self.metadata.file_metadata();
-        let comments = self.value(COMMENTS_KEY).unwrap_or_default();
-        rows == Some(file.num_rows())
-            && self.sums.len() == 1 + groups.len() * file.schema_descr().num_columns()
-            && self.sums[0] == crc32fast::hash(comments.as_bytes())
-            && self.footer_is_sound()
-    }
-
-    /// Whether the footer is as it was written. The checksums of the columns say
-    /// nothing of what it tells about places, by which groups of rows are skipped.
-    fn footer_is_sound(&self) -> bool {
-        let file = Whole(&self.file);
-        let sound = || {
-            if file.get_bytes(0, 4).ok()?[..] != b"PAR1"[..] {
-                return None;
-            }
-            let end = file.len().checked_sub(8)?;
-            let length = file.get_bytes(end, 4).ok()?;
-            let length = u32::from_le_bytes(length[..].try_into().ok()?);
-            let start = end.checked_sub(length.into())?;
-            let footer = file.get_bytes(start, length as usize).ok()?;
-            let (at, sum) = footer_sum(&footer)?;
-            Some(footer[at..].starts_with(sum.as_bytes()))
-        };
-        sound() == Some(true)
+            layer,
+            comments: text(COMMENTS_KEY),
+            net_comments: text(NET_COMMENTS_KEY),
+            sums,
+            footer,
+        })
     }
 
     /// Reads the whole file and compares the checksums of all columns. The functions
     /// here do so with every column they read; this is for other programs, which do
     /// not know the checksums.
     pub fn verify(&self) -> Result<(), ChainError> {
+        let mut first = [0; MAGIC.len()];
+        read_at(&self.file, &mut first, 0).map_err(|error| table_error(&self.path, error))?;
+        if first != *MAGIC {
+            return Err(damaged(&self.path));
+        }
         let groups: Vec<Group> = self.groups().collect();
         groups.par_iter().try_for_each(|group| {
-            (0..group.metadata.num_columns()).try_for_each(|n| group.bytes(n).map(|_| ()))
+            let ahead = group.ahead(Column::RName, last_column(self.layer))?;
+            let group = group.with(&ahead);
+            (0..self.footer.columns).try_for_each(|n| group.bytes(n).map(|_| ()))
         })
     }
 
@@ -259,19 +277,14 @@ impl Table {
         self.layer
     }
 
-    fn value(&self, key: &str) -> Option<&str> {
-        let pairs = self.metadata.file_metadata().key_value_metadata()?;
-        pairs.iter().find(|pair| pair.key == key)?.value.as_deref()
-    }
-
     /// The comment lines of the net that a net layer is from.
     pub fn net_comments(&self) -> impl Iterator<Item = &str> {
-        self.value(NET_COMMENTS_KEY).unwrap_or_default().lines()
+        self.net_comments.lines()
     }
 
     /// The comment lines of the chain file, with the number of chains before each.
     pub fn comments(&self) -> Vec<(u64, &str)> {
-        let lines = self.value(COMMENTS_KEY).unwrap_or_default().lines();
+        let lines = self.comments.lines();
         lines
             .filter_map(|line| line.split_once('\t'))
             .filter_map(|(before, line)| Some((before.parse().ok()?, line)))
@@ -280,16 +293,15 @@ impl Table {
 
     /// The number of rows.
     pub fn rows(&self) -> usize {
-        self.metadata.file_metadata().num_rows() as usize
+        self.footer.rows
     }
 
     /// The groups of rows, in the order of the reference.
     pub fn groups(&self) -> impl ExactSizeIterator<Item = Group<'_>> {
-        let groups = self.metadata.row_groups();
-        groups.iter().enumerate().map(|(number, metadata)| Group {
+        (0..self.footer.groups.len()).map(|number| Group {
             table: self,
             number,
-            metadata,
+            ahead: None,
         })
     }
 
@@ -357,6 +369,8 @@ impl Table {
             .par_iter()
             .enumerate()
             .map(|(n, group)| {
+                let ahead = group.ahead(Column::RName, Column::ChainQEnd)?;
+                let group = &group.with(&ahead);
                 let (ranges, picked) = pick(group)?;
                 let numbers = group.small_numbers(Column::Chain, &ranges)?;
                 let rows = Rows::read(group, &ranges, starts)?;
@@ -668,13 +682,49 @@ pub(super) fn ranges(rows: usize, wanted: impl Fn(usize) -> bool) -> Vec<Range<u
 pub struct Group<'a> {
     table: &'a Table,
     number: usize,
-    metadata: &'a RowGroupMetaData,
+    ahead: Option<&'a Ahead>,
+}
+
+/// Columns of a group that were read at once: on a shared disk each time that
+/// something is read takes longer than what is read of a small column.
+pub(super) struct Ahead {
+    start: u64,
+    bytes: Bytes,
 }
 
 impl<'a> Group<'a> {
+    /// Reads all columns from `first` to `last`, for [`Group::with`].
+    pub(super) fn ahead(&self, first: Column, last: Column) -> Result<Ahead, ChainError> {
+        let (start, _) = self.table.footer.place(self.number, first as usize);
+        let (end, length) = self.table.footer.place(self.number, last as usize);
+        let bytes = self.stored(start, (end - start) as usize + length)?;
+        Ok(Ahead { start, bytes })
+    }
+
+    /// The same group, which takes the columns in `ahead` from there.
+    pub(super) fn with<'b>(&self, ahead: &'b Ahead) -> Group<'b>
+    where
+        'a: 'b,
+    {
+        Group {
+            ahead: Some(ahead),
+            ..*self
+        }
+    }
+
+    /// Bytes of the file.
+    fn stored(&self, start: u64, length: usize) -> Result<Bytes, ChainError> {
+        bytes_at(&self.table.file, start, length)
+            .map_err(|error| table_error(&self.table.path, error))
+    }
+
+    fn about(&self) -> &'a GroupOf {
+        &self.table.footer.groups[self.number]
+    }
+
     /// The number of rows.
     pub fn len(&self) -> usize {
-        self.metadata.num_rows() as usize
+        self.about().rows as usize
     }
 
     /// Whether there are no rows.
@@ -691,50 +741,52 @@ impl<'a> Group<'a> {
     /// The first and the last name of the sequences of the reference, in the order
     /// of their bytes.
     pub fn names(&self) -> Option<(&'a [u8], &'a [u8])> {
-        match self.metadata.column(Column::RName as usize).statistics() {
-            Some(Statistics::ByteArray(names)) => {
-                Some((names.min_opt()?.data(), names.max_opt()?.data()))
-            }
-            _ => None,
-        }
+        self.table.footer.names(self.number)
     }
 
     /// Name and size of the sequence, if all rows are on the same.
     pub(super) fn only_sequence(&self) -> Option<(&'a [u8], i64)> {
         let (name, last) = self.names()?;
-        let sizes = self.metadata.column(Column::RSize as usize).statistics();
-        match sizes {
-            Some(Statistics::Int64(sizes)) if name == last => {
-                Some((name, *sizes.min_opt()?)).filter(|(_, size)| Some(size) == sizes.max_opt())
-            }
-            _ => None,
-        }
+        let (size, largest) = self.about().sizes?;
+        (name == last && size == largest).then_some((name, size))
     }
 
     /// The lowest and the highest tile of any sequence.
     pub fn tile_span(&self) -> Option<(u32, u32)> {
-        match self.metadata.column(Column::Tile as usize).statistics() {
-            Some(Statistics::Int32(tiles)) => Some((
-                u32::try_from(*tiles.min_opt()?).ok()?,
-                u32::try_from(*tiles.max_opt()?).ok()?,
-            )),
-            _ => None,
-        }
+        let (low, high) = self.about().tiles?;
+        u32::try_from(low).ok().zip(u32::try_from(high).ok())
     }
 
     /// Whether rows of these tiles of a sequence can be in it.
     pub fn may_have(&self, name: &[u8], tiles: &Range<u32>) -> bool {
-        let Some((first, last)) = self.names() else {
-            return true;
+        let among = |(first, last)| first <= name && name <= last;
+        let (low, high) = self.tiles_of(name);
+        self.names().is_none_or(among) && tiles.start <= high && tiles.end > low
+    }
+
+    /// The lowest and the highest tile that rows of this sequence can have in it, if
+    /// there are any. Of a group with several sequences this is known from the groups
+    /// before and behind it, since the rows are sorted by sequence and tile.
+    pub(super) fn tiles_of(&self, name: &[u8]) -> (u32, u32) {
+        let (mut low, mut high) = self.tile_span().unwrap_or((0, u32::MAX));
+        let groups = &self.table.footer.groups;
+        let only_with_it = |number: Option<usize>| {
+            let number = number.filter(|&number| number < groups.len())?;
+            let group = Group {
+                number,
+                ahead: None,
+                ..*self
+            };
+            let is_it = group.names() == Some((name, name));
+            is_it.then(|| group.tile_span())?
         };
-        if name < first || name > last {
-            return false;
+        if let Some((_, before)) = only_with_it(self.number.checked_sub(1)) {
+            low = low.max(before);
         }
-        // With several sequences the lowest tile is that of any of them.
-        first != last
-            || self
-                .tile_span()
-                .is_none_or(|(low, high)| tiles.start <= high && tiles.end > low)
+        if let Some((behind, _)) = only_with_it(self.number.checked_add(1)) {
+            high = high.min(behind);
+        }
+        (low, high)
     }
 
     /// Whether rows of this place can be in it.
@@ -798,6 +850,12 @@ impl<'a> Group<'a> {
     fn some_lists(&self, ranges: &[Range<usize>], query: bool) -> Result<Lists, ChainError> {
         let rows = ranges.iter().map(Range::len).sum();
         let mut lists = Lists::default();
+        if rows == 0 {
+            return Ok(lists);
+        }
+        let last = if query { Column::Dq } else { Column::Dr };
+        let ahead = self.ahead(Column::Size, last)?;
+        let group = self.with(&ahead);
         let (mut defined, mut repeated) = (Vec::new(), Vec::new());
         for (column, list) in [
             (Column::Size, &mut lists.size),
@@ -809,7 +867,7 @@ impl<'a> Group<'a> {
             }
             defined.clear();
             repeated.clear();
-            *list = self.read::<Int32Type>(column, ranges, &mut defined, &mut repeated)?;
+            *list = group.read::<Int32Type>(column, ranges, &mut defined, &mut repeated)?;
             if column == Column::Size {
                 lists.ends.reserve(rows);
                 let mut end = 0;
@@ -847,11 +905,17 @@ impl<'a> Group<'a> {
 
     /// The bytes of a column, if they are as they were written.
     fn bytes(&self, column: usize) -> Result<Bytes, ChainError> {
-        let (start, length) = self.metadata.column(column).byte_range();
-        let bytes = Whole(&self.table.file)
-            .get_bytes(start, length as usize)
-            .map_err(at(&self.table.path))?;
-        let columns = self.metadata.num_columns();
+        let (start, length) = self.table.footer.place(self.number, column);
+        let ahead = self.ahead.and_then(|ahead| {
+            let first = usize::try_from(start.checked_sub(ahead.start)?).ok()?;
+            let there = first.checked_add(length)? <= ahead.bytes.len();
+            there.then(|| ahead.bytes.slice(first..first + length))
+        });
+        let bytes = match ahead {
+            Some(bytes) => bytes,
+            None => self.stored(start, length)?,
+        };
+        let columns = self.table.footer.columns;
         if crc32fast::hash(&bytes) != self.table.sums[1 + self.number * columns + column] {
             return Err(damaged(&self.table.path));
         }
@@ -864,11 +928,13 @@ impl<'a> Group<'a> {
         if self.table.layer != Layer::Net {
             return Err(table_error(&self.table.path, "it is no net layer"));
         }
-        let level = self.column::<Int32Type>(Column::NetLevel, ranges)?;
-        let class = self.column::<Int32Type>(Column::SynClass, ranges)?;
-        let score = self.numbers(Column::FillScore, ranges)?;
+        let ahead = self.ahead(Column::NetLevel, Column::FillScore)?;
+        let group = self.with(&ahead);
+        let level = group.column::<Int32Type>(Column::NetLevel, ranges)?;
+        let class = group.column::<Int32Type>(Column::SynClass, ranges)?;
+        let score = group.numbers(Column::FillScore, ranges)?;
         let mut known = Vec::new();
-        let rbest = self.read::<BoolType>(Column::IsRbest, ranges, &mut known, &mut Vec::new())?;
+        let rbest = group.read::<BoolType>(Column::IsRbest, ranges, &mut known, &mut Vec::new())?;
         let mut rbest = rbest.into_iter();
         let mut all = Vec::with_capacity(level.len());
         for (((level, class), fill_score), known) in level.iter().zip(class).zip(score).zip(known) {
@@ -903,11 +969,13 @@ impl<'a> Group<'a> {
         if rows == 0 {
             return Ok(values);
         }
-        let metadata = self.metadata.column(column as usize);
-        let (start, _) = metadata.byte_range();
-        let bytes = self.bytes(column as usize)?;
-        let chunk = Chunk { start, bytes };
-        let pages = SerializedPageReader::new(Arc::new(chunk), metadata, self.len(), None)
+        let metadata = self.table.footer.column(self.number, column as usize);
+        let metadata = metadata.map_err(&error)?;
+        let chunk = Chunk {
+            start: metadata.byte_range().0,
+            bytes: self.bytes(column as usize)?,
+        };
+        let pages = SerializedPageReader::new(Arc::new(chunk), &metadata, self.len(), None)
             .map_err(&error)?;
         let mut reader = ColumnReaderImpl::<T>::new(metadata.column_descr_ptr(), Box::new(pages));
         let mut row = 0;
@@ -932,30 +1000,42 @@ impl<'a> Group<'a> {
     }
 }
 
-/// A file that is read at any place, by several threads at once.
-struct Whole<'a>(&'a File);
+/// What a Parquet file begins and ends with.
+const MAGIC: &[u8; 4] = b"PAR1";
 
-impl Length for Whole<'_> {
-    fn len(&self) -> u64 {
-        self.0.metadata().map_or(0, |metadata| metadata.len())
+/// The footer of a file of this length, and where it begins.
+fn read_footer(file: &File, length: u64) -> parquet::errors::Result<(Bytes, u64)> {
+    // Longer than most, so that it is read at once.
+    const USUAL: u64 = 1 << 19;
+    let wrong = |reason: &str| ParquetError::General(reason.to_owned());
+    let last = bytes_at(
+        file,
+        length.saturating_sub(USUAL),
+        length.min(USUAL) as usize,
+    )?;
+    let Some((before, end)) = last.split_last_chunk::<8>() else {
+        return Err(wrong("it is too short for a Parquet file"));
+    };
+    if !end.ends_with(MAGIC) {
+        return Err(wrong("it is no Parquet file, or is not complete"));
     }
+    let size = u32::from_le_bytes([end[0], end[1], end[2], end[3]]);
+    let start = (length - 8).checked_sub(size.into());
+    let start = start.ok_or_else(|| wrong("its footer is longer than the file"))?;
+    let footer = match before.len().checked_sub(size as usize) {
+        Some(first) => last.slice(first..before.len()),
+        None => bytes_at(file, start, size as usize)?,
+    };
+    Ok((footer, start))
 }
 
-impl ChunkReader for Whole<'_> {
-    type T = bytes::buf::Reader<Bytes>;
-
-    fn get_read(&self, start: u64) -> parquet::errors::Result<Self::T> {
-        let length = self.len().saturating_sub(start) as usize;
-        Ok(self.get_bytes(start, length)?.reader())
-    }
-
-    fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<Bytes> {
-        let mut bytes = vec![0; length];
-        read_at(self.0, &mut bytes, start)?;
-        Ok(bytes.into())
-    }
+fn bytes_at(file: &File, start: u64, length: usize) -> std::io::Result<Bytes> {
+    let mut bytes = vec![0; length];
+    read_at(file, &mut bytes, start)?;
+    Ok(bytes.into())
 }
 
+/// Reads at any place, by several threads at once.
 #[cfg(unix)]
 fn read_at(file: &File, bytes: &mut [u8], start: u64) -> std::io::Result<()> {
     std::os::unix::fs::FileExt::read_exact_at(file, bytes, start)

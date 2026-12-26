@@ -169,7 +169,9 @@ pub fn open_store(
     only: Option<&[String]>,
 ) -> Result<Store, CliError> {
     let store = Store::open_layer(path, layer.into(), only)?;
-    if only.is_none() && path.is_dir() {
+    // Nothing more has to be looked for if each has it.
+    let all = |path: &Path| Store::names(path).map_or(0, |names| names.len());
+    if only.is_none() && path.is_dir() && all(path) > store.species.len() {
         let other = match layer {
             LayerName::Chains => Layer::Net,
             LayerName::Net => Layer::Chains,
