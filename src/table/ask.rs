@@ -101,7 +101,7 @@ impl<'a> Places<'a> {
         let tiles = group.tiles(&all)?;
         let names = match group.names() {
             Some((first, last)) if first == last => vec![ByteArray::from(first.to_vec())],
-            _ => group.text(Column::TName, &all)?,
+            _ => group.text(Column::RName, &all)?,
         };
         let name = |row: usize| names[if names.len() == 1 { 0 } else { row }].data();
         let mut of_rows: Vec<&[Piece]> = Vec::with_capacity(tiles.len());
@@ -150,7 +150,7 @@ pub struct Stretch {
     pub place: u32,
     /// The number of the chain in its file.
     pub chain: u32,
-    pub t_start: u32,
+    pub r_start: u32,
     /// On the plus strand of the query.
     pub q_start: u32,
     pub size: u32,
@@ -180,14 +180,14 @@ pub fn on_plus(strand: Strand, size: u32, start: u32, end: u32) -> (u32, u32) {
 
 /// The columns that say where the blocks are.
 struct Blocks {
-    t_start: Vec<i64>,
+    r_start: Vec<i64>,
     lists: Lists,
 }
 
 impl Blocks {
     fn read(group: &Group, ranges: &[Range<usize>]) -> Result<Self, ChainError> {
         Ok(Blocks {
-            t_start: group.numbers(Column::TStart, ranges)?,
+            r_start: group.numbers(Column::RStart, ranges)?,
             lists: group.lists(ranges)?,
         })
     }
@@ -270,7 +270,7 @@ impl Found {
             number(Column::Score)?,
             number(Column::Id)?,
         );
-        let (chain_start, chain_end) = (number(Column::ChainTStart)?, number(Column::ChainTEnd)?);
+        let (chain_start, chain_end) = (number(Column::ChainRStart)?, number(Column::ChainREnd)?);
         let (q_start, q_size) = (number(Column::QStart)?, number(Column::QSize)?);
         let q_gap = number(Column::QGap)?;
         let q_name = group.text(Column::QName, &ranges)?;
@@ -296,14 +296,14 @@ impl Found {
 
             starts.clear();
             ends.clear();
-            let (mut t, mut q) = (blocks.t_start[row], q_start[row]);
+            let (mut r, mut q) = (blocks.r_start[row], q_start[row]);
             for block in blocks.lists.row(row) {
-                starts.push((t, q));
-                ends.push(t + i64::from(block.size));
-                t += i64::from(block.size) + i64::from(block.gap_reference);
+                starts.push((r, q));
+                ends.push(r + i64::from(block.size));
+                r += i64::from(block.size) + i64::from(block.gap_reference);
                 q += i64::from(block.size) + i64::from(block.gap_query);
             }
-            starts.push((t, q));
+            starts.push((r, q));
 
             let strand = match q_strand[row].data() {
                 b"-" => Strand::Minus,
@@ -325,17 +325,17 @@ impl Found {
                 let mut aligned = 0;
                 let (mut q_first, mut q_last) = (i64::MAX, 0);
                 for n in first..ends.len() {
-                    let (t, q) = starts[n];
-                    if t >= end {
+                    let (r, q) = starts[n];
+                    if r >= end {
                         break;
                     }
-                    let (from, to) = (t.max(start), ends[n].min(end));
+                    let (from, to) = (r.max(start), ends[n].min(end));
                     if from >= to {
                         continue;
                     }
                     aligned += to - from;
-                    q_first = q_first.min(q + from - t);
-                    q_last = q + to - t;
+                    q_first = q_first.min(q + from - r);
+                    q_last = q + to - r;
                     match found.covers.last_mut() {
                         Some(last) if last.0 == piece.place && last.2 == from as u32 => {
                             last.2 = to as u32;
@@ -344,11 +344,11 @@ impl Found {
                     }
                     if stretches {
                         let (q, _) =
-                            on_plus(strand, size, (q + from - t) as u32, (q + to - t) as u32);
+                            on_plus(strand, size, (q + from - r) as u32, (q + to - r) as u32);
                         found.stretches.push(Stretch {
                             place: piece.place,
                             chain: chain[row] as u32,
-                            t_start: from as u32,
+                            r_start: from as u32,
                             q_start: q,
                             size: (to - from) as u32,
                         });
@@ -357,11 +357,11 @@ impl Found {
                 if aligned == 0 {
                     // From the last block before the place to the first behind it.
                     // There can be blocks of 0 bases between them.
-                    let next = starts.partition_point(|&(t, _)| t < end);
+                    let next = starts.partition_point(|&(r, _)| r < end);
                     q_last = starts[next.min(ends.len())].1;
                     q_first = if first > 0 {
-                        let (t, q) = starts[first - 1];
-                        q + ends[first - 1] - t
+                        let (r, q) = starts[first - 1];
+                        q + ends[first - 1] - r
                     } else {
                         q_start[row] - q_gap[row]
                     };
@@ -417,17 +417,17 @@ impl Store {
                 if ranges.is_empty() {
                     continue;
                 }
-                let t_start = group.numbers(Column::TStart, &ranges)?;
+                let r_start = group.numbers(Column::RStart, &ranges)?;
                 let lists = group.lists_of_reference(&ranges)?;
                 for (row, pieces) in pieces.iter().enumerate() {
-                    let mut t = t_start[row];
+                    let mut r = r_start[row];
                     for block in lists.row(row) {
-                        let end = t + i64::from(block.size);
+                        let end = r + i64::from(block.size);
                         for piece in *pieces {
                             if i64::from(piece.start) >= end {
                                 break;
                             }
-                            let from = t.max(i64::from(piece.start));
+                            let from = r.max(i64::from(piece.start));
                             let to = end.min(i64::from(piece.end));
                             if from < to {
                                 let shift = depth.shift(piece.place as usize);
@@ -435,7 +435,7 @@ impl Store {
                                 any = true;
                             }
                         }
-                        t = end + i64::from(block.gap_reference);
+                        r = end + i64::from(block.gap_reference);
                     }
                 }
             }
@@ -457,8 +457,8 @@ impl Store {
                 if let Some((name, size)) = group.only_sequence() {
                     return Ok(vec![(name.to_vec(), size)]);
                 }
-                let names = group.text(Column::TName, &group.all())?;
-                let sizes = group.numbers(Column::TSize, &group.all())?;
+                let names = group.text(Column::RName, &group.all())?;
+                let sizes = group.numbers(Column::RSize, &group.all())?;
                 let mut some: Vec<(Vec<u8>, i64)> = Vec::new();
                 for (name, size) in names.iter().zip(sizes) {
                     if some.last().is_none_or(|(last, _)| last != name.data()) {

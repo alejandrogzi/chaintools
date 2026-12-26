@@ -37,11 +37,11 @@ const GROUP_TILES: usize = 128;
 struct Head {
     score: i64,
     id: u64,
-    t_name: u32,
-    t_size: u32,
-    t_strand: Strand,
-    t_start: u32,
-    t_end: u32,
+    r_name: u32,
+    r_size: u32,
+    r_strand: Strand,
+    r_start: u32,
+    r_end: u32,
     q_name: u32,
     q_size: u32,
     q_strand: Strand,
@@ -54,9 +54,9 @@ struct Head {
 struct Row {
     head: u32,
     tile: u32,
-    t_start: u32,
+    r_start: u32,
     q_start: u32,
-    t_gap: u32,
+    r_gap: u32,
     q_gap: u32,
     aligned: u32,
     /// Its blocks in the lists of the part.
@@ -76,7 +76,7 @@ pub struct Part {
     heads: Vec<Head>,
     rows: Vec<Row>,
     size: Vec<i32>,
-    dt: Vec<i32>,
+    dr: Vec<i32>,
     dq: Vec<i32>,
     /// Comment lines, with the number of chains of this part before them.
     comments: Vec<(usize, Vec<u8>)>,
@@ -104,19 +104,19 @@ impl Part {
             return Err(wrong("chain without any alignment blocks"));
         };
         // Wide enough for the sum of any gap and block with a position.
-        let (mut t, mut q) = (
+        let (mut r, mut q) = (
             u64::from(header.reference_start),
             u64::from(header.query_start),
         );
         for (n, block) in blocks.iter().enumerate() {
-            t += u64::from(block.size);
+            r += u64::from(block.size);
             q += u64::from(block.size);
             if n < last {
-                t += u64::from(block.gap_reference);
+                r += u64::from(block.gap_reference);
                 q += u64::from(block.gap_query);
             }
         }
-        if t != u64::from(header.reference_end) || q != u64::from(header.query_end) {
+        if r != u64::from(header.reference_end) || q != u64::from(header.query_end) {
             return Err(wrong("chain blocks do not sum to the span of the header"));
         }
         if self.size.len() + blocks.len() + (header.reference_end >> TILE_BITS) as usize
@@ -126,18 +126,18 @@ impl Part {
         }
 
         let head = self.heads.len() as u32;
-        let (t_name, q_name) = (
+        let (r_name, q_name) = (
             self.number(&header.reference_name),
             self.number(&header.query_name),
         );
         self.heads.push(Head {
             score: header.score,
             id: header.id,
-            t_name,
-            t_size: header.reference_size,
-            t_strand: header.reference_strand,
-            t_start: header.reference_start,
-            t_end: header.reference_end,
+            r_name,
+            r_size: header.reference_size,
+            r_strand: header.reference_strand,
+            r_start: header.reference_start,
+            r_end: header.reference_end,
             q_name,
             q_size: header.query_size,
             q_strand: header.query_strand,
@@ -149,32 +149,32 @@ impl Part {
     }
 
     /// Cuts the blocks of a chain at the borders of the tiles.
-    fn cut(&mut self, head: u32, mut t: u32, mut q: u32, blocks: &[Block]) {
+    fn cut(&mut self, head: u32, mut r: u32, mut q: u32, blocks: &[Block]) {
         let mut row = Row {
             head,
-            tile: tile_of(t),
-            t_start: t,
+            tile: tile_of(r),
+            r_start: r,
             q_start: q,
-            t_gap: 0,
+            r_gap: 0,
             q_gap: 0,
             aligned: 0,
             first: self.size.len() as u32,
             blocks: 0,
             continues: false,
         };
-        let (mut t_gap, mut q_gap) = (0, 0);
+        let (mut r_gap, mut q_gap) = (0, 0);
         for (n, block) in blocks.iter().enumerate() {
             let mut left = block.size;
             loop {
-                let tile = tile_of(t);
+                let tile = tile_of(r);
                 while row.tile < tile {
                     self.rows.push(row);
                     // Without blocks, unless it is the tile of this one.
                     row = Row {
                         tile: row.tile + 1,
-                        t_start: t,
+                        r_start: r,
                         q_start: q,
-                        t_gap,
+                        r_gap,
                         q_gap,
                         aligned: 0,
                         first: self.size.len() as u32,
@@ -183,29 +183,29 @@ impl Part {
                         ..row
                     };
                 }
-                let piece = left.min((((u64::from(tile) + 1) << TILE_BITS) - u64::from(t)) as u32);
+                let piece = left.min((((u64::from(tile) + 1) << TILE_BITS) - u64::from(r)) as u32);
                 self.size.push(piece as i32);
                 row.blocks += 1;
                 row.aligned += piece;
                 left -= piece;
-                t += piece;
+                r += piece;
                 q += piece;
                 if left == 0 {
                     break;
                 }
-                self.dt.push(0);
+                self.dr.push(0);
                 self.dq.push(0);
                 row.continues = true;
-                (t_gap, q_gap) = (0, 0);
+                (r_gap, q_gap) = (0, 0);
             }
-            (t_gap, q_gap) = if n + 1 < blocks.len() {
+            (r_gap, q_gap) = if n + 1 < blocks.len() {
                 (block.gap_reference, block.gap_query)
             } else {
                 (0, 0)
             };
-            self.dt.push(t_gap as i32);
+            self.dr.push(r_gap as i32);
             self.dq.push(q_gap as i32);
-            t += t_gap;
+            r += r_gap;
             q += q_gap;
         }
         self.rows.push(row);
@@ -215,7 +215,7 @@ impl Part {
     fn number(&mut self, name: &[u8]) -> u32 {
         // Chains next to each other mostly have the same.
         if let Some(head) = self.heads.last() {
-            for number in [head.t_name, head.q_name] {
+            for number in [head.r_name, head.q_name] {
                 if self.names[number as usize] == name {
                     return number;
                 }
@@ -237,7 +237,7 @@ struct Key {
     /// Place of the reference name among all names.
     name: u32,
     tile: u32,
-    t_start: u32,
+    r_start: u32,
     chain: u32,
     part: u32,
     row: u32,
@@ -325,9 +325,9 @@ impl Writer {
             .flat_map_iter(|n| {
                 let (part, places, first) = (&self.parts[n], &places[n], firsts[n]);
                 part.rows.iter().enumerate().map(move |(row, at)| Key {
-                    name: places[part.heads[at.head as usize].t_name as usize],
+                    name: places[part.heads[at.head as usize].r_name as usize],
                     tile: at.tile,
-                    t_start: at.t_start,
+                    r_start: at.r_start,
                     chain: first + at.head,
                     part: n as u32,
                     row: row as u32,
@@ -434,7 +434,7 @@ impl Writer {
             .iter()
             .map(|(part, _, head)| name(&part.names[head.q_name as usize]))
             .collect();
-        let t_names: Vec<ByteArray> = keys
+        let r_names: Vec<ByteArray> = keys
             .iter()
             .map(|key| name(names[key.name as usize]))
             .collect();
@@ -447,21 +447,21 @@ impl Writer {
         let score: Vec<i64> = rows.iter().map(|(.., head)| head.score).collect();
 
         let mut encode = || {
-            encoder.flat::<ByteArrayType>(&t_names)?;
+            encoder.flat::<ByteArrayType>(&r_names)?;
             encoder.flat::<Int32Type>(&tile)?;
             encoder.flat::<Int64Type>(&chain)?;
-            encoder.flat::<Int64Type>(&long(&|row, _| row.t_start))?;
+            encoder.flat::<Int64Type>(&long(&|row, _| row.r_start))?;
             encoder.flat::<Int64Type>(&long(&|row, _| row.q_start))?;
-            encoder.flat::<Int64Type>(&long(&|row, _| row.t_gap))?;
+            encoder.flat::<Int64Type>(&long(&|row, _| row.r_gap))?;
             encoder.flat::<Int64Type>(&long(&|row, _| row.q_gap))?;
             encoder.flat::<Int32Type>(&aligned)?;
             encoder.flat::<BoolType>(&continues)?;
             encoder.flat::<Int64Type>(&id)?;
             encoder.flat::<Int64Type>(&score)?;
-            encoder.flat::<Int64Type>(&long(&|_, head| head.t_size))?;
-            encoder.flat::<ByteArrayType>(&text(&|_, head| strand(head.t_strand)))?;
-            encoder.flat::<Int64Type>(&long(&|_, head| head.t_start))?;
-            encoder.flat::<Int64Type>(&long(&|_, head| head.t_end))?;
+            encoder.flat::<Int64Type>(&long(&|_, head| head.r_size))?;
+            encoder.flat::<ByteArrayType>(&text(&|_, head| strand(head.r_strand)))?;
+            encoder.flat::<Int64Type>(&long(&|_, head| head.r_start))?;
+            encoder.flat::<Int64Type>(&long(&|_, head| head.r_end))?;
             encoder.flat::<ByteArrayType>(&q_names)?;
             encoder.flat::<Int64Type>(&long(&|_, head| head.q_size))?;
             encoder.flat::<ByteArrayType>(&text(&|_, head| strand(head.q_strand)))?;
@@ -479,7 +479,7 @@ impl Writer {
                 }
             }
             let lists: [fn(&Part) -> &Vec<i32>; 3] =
-                [|part| &part.size, |part| &part.dt, |part| &part.dq];
+                [|part| &part.size, |part| &part.dr, |part| &part.dq];
             let mut values = Vec::with_capacity(defined.len());
             for list in lists {
                 values.clear();
@@ -542,15 +542,15 @@ fn properties() -> parquet::errors::Result<WriterPropertiesPtr> {
         .set_dictionary_enabled(false)
         .set_encoding(Encoding::BYTE_STREAM_SPLIT)
         .set_column_encoding("continues".into(), Encoding::PLAIN);
-    for name in ["tile", "t_start"] {
+    for name in ["tile", "r_start"] {
         properties = properties.set_column_encoding(name.into(), Encoding::DELTA_BINARY_PACKED);
     }
-    for name in ["t_name", "t_strand", "q_name", "q_strand"] {
+    for name in ["r_name", "r_strand", "q_name", "q_strand"] {
         properties = properties
             .set_column_encoding(name.into(), Encoding::PLAIN)
             .set_column_dictionary_enabled(name.into(), true);
     }
-    for name in ["size", "dt", "dq"] {
+    for name in ["size", "dr", "dq"] {
         let path = [name, "list", "element"].map(str::to_owned).to_vec();
         properties = properties
             .set_column_statistics_enabled(ColumnPath::new(path), EnabledStatistics::None);

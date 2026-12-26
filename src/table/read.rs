@@ -28,28 +28,28 @@ use crate::{Block, ChainError, OwnedChain, Strand};
 /// The columns of a table, in their order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Column {
-    TName,
+    RName,
     Tile,
     Chain,
-    TStart,
+    RStart,
     QStart,
-    TGap,
+    RGap,
     QGap,
     Aligned,
     Continues,
     Id,
     Score,
-    TSize,
-    TStrand,
-    ChainTStart,
-    ChainTEnd,
+    RSize,
+    RStrand,
+    ChainRStart,
+    ChainREnd,
     QName,
     QSize,
     QStrand,
     ChainQStart,
     ChainQEnd,
     Size,
-    Dt,
+    Dr,
     Dq,
 }
 
@@ -68,7 +68,7 @@ pub struct Lists {
     /// Where the blocks of each row end; those of the first begin at 0.
     ends: Vec<u32>,
     size: Vec<i32>,
-    dt: Vec<i32>,
+    dr: Vec<i32>,
     dq: Vec<i32>,
 }
 
@@ -81,11 +81,11 @@ impl Lists {
         let blocks = first as usize..self.ends[row] as usize;
         self.size[blocks.clone()]
             .iter()
-            .zip(&self.dt[blocks.clone()])
+            .zip(&self.dr[blocks.clone()])
             .zip(&self.dq[blocks])
-            .map(|((&size, &dt), &dq)| Block {
+            .map(|((&size, &dr), &dq)| Block {
                 size: size as u32,
-                gap_reference: dt as u32,
+                gap_reference: dr as u32,
                 gap_query: dq as u32,
             })
     }
@@ -344,11 +344,11 @@ impl Chains {
         let mut chain = self.groups[parts[0].group as usize].header(parts[0].row as usize);
         chain.blocks.reserve_exact(self.blocks(n));
         let mut goes_on = false;
-        let (mut t, mut q) = (0, 0);
+        let (mut r, mut q) = (0, 0);
         for part in parts {
             let rows = &self.groups[part.group as usize];
             for block in rows.lists.row(part.row as usize) {
-                t += u64::from(block.size) + u64::from(block.gap_reference);
+                r += u64::from(block.size) + u64::from(block.gap_reference);
                 q += u64::from(block.size) + u64::from(block.gap_query);
                 match chain.blocks.last_mut() {
                     Some(cut) if goes_on => {
@@ -366,7 +366,7 @@ impl Chains {
         let last = chain.blocks.last();
         if goes_on
             || last.is_none_or(|last| (last.gap_reference, last.gap_query) != (0, 0))
-            || u64::from(chain.reference_start) + t != u64::from(chain.reference_end)
+            || u64::from(chain.reference_start) + r != u64::from(chain.reference_end)
             || u64::from(chain.query_start) + q != u64::from(chain.query_end)
         {
             let reason = format!("rows of chain {} are missing", parts[0].chain);
@@ -381,11 +381,11 @@ struct Rows {
     continues: Vec<bool>,
     id: Vec<i64>,
     score: Vec<i64>,
-    t_name: Names,
-    t_size: Vec<u32>,
-    t_strand: Names,
-    t_start: Vec<u32>,
-    t_end: Vec<u32>,
+    r_name: Names,
+    r_size: Vec<u32>,
+    r_strand: Names,
+    r_start: Vec<u32>,
+    r_end: Vec<u32>,
     q_name: Names,
     q_size: Vec<u32>,
     q_strand: Names,
@@ -433,11 +433,11 @@ impl Rows {
             continues: group.continues(ranges)?,
             id: group.numbers(Column::Id, ranges)?,
             score: group.numbers(Column::Score, ranges)?,
-            t_name: text(Column::TName)?,
-            t_size: number(Column::TSize)?,
-            t_strand: text(Column::TStrand)?,
-            t_start: number(Column::ChainTStart)?,
-            t_end: number(Column::ChainTEnd)?,
+            r_name: text(Column::RName)?,
+            r_size: number(Column::RSize)?,
+            r_strand: text(Column::RStrand)?,
+            r_start: number(Column::ChainRStart)?,
+            r_end: number(Column::ChainREnd)?,
             q_name: text(Column::QName)?,
             q_size: number(Column::QSize)?,
             q_strand: text(Column::QStrand)?,
@@ -455,11 +455,11 @@ impl Rows {
         };
         OwnedChain {
             score: self.score[row],
-            reference_name: self.t_name.row(row).to_vec(),
-            reference_size: self.t_size[row],
-            reference_strand: strand(self.t_strand.row(row)),
-            reference_start: self.t_start[row],
-            reference_end: self.t_end[row],
+            reference_name: self.r_name.row(row).to_vec(),
+            reference_size: self.r_size[row],
+            reference_strand: strand(self.r_strand.row(row)),
+            reference_start: self.r_start[row],
+            reference_end: self.r_end[row],
             query_name: self.q_name.row(row).to_vec(),
             query_size: self.q_size[row],
             query_strand: strand(self.q_strand.row(row)),
@@ -513,7 +513,7 @@ impl<'a> Group<'a> {
     /// The first and the last name of the sequences of the reference, in the order
     /// of their bytes.
     pub fn names(&self) -> Option<(&'a [u8], &'a [u8])> {
-        match self.metadata.column(Column::TName as usize).statistics() {
+        match self.metadata.column(Column::RName as usize).statistics() {
             Some(Statistics::ByteArray(names)) => {
                 Some((names.min_opt()?.data(), names.max_opt()?.data()))
             }
@@ -524,7 +524,7 @@ impl<'a> Group<'a> {
     /// Name and size of the sequence, if all rows are on the same.
     pub(super) fn only_sequence(&self) -> Option<(&'a [u8], i64)> {
         let (name, last) = self.names()?;
-        let sizes = self.metadata.column(Column::TSize as usize).statistics();
+        let sizes = self.metadata.column(Column::RSize as usize).statistics();
         match sizes {
             Some(Statistics::Int64(sizes)) if name == last => {
                 Some((name, *sizes.min_opt()?)).filter(|(_, size)| Some(size) == sizes.max_opt())
@@ -623,7 +623,7 @@ impl<'a> Group<'a> {
         let (mut defined, mut repeated) = (Vec::new(), Vec::new());
         for (column, list) in [
             (Column::Size, &mut lists.size),
-            (Column::Dt, &mut lists.dt),
+            (Column::Dr, &mut lists.dr),
             (Column::Dq, &mut lists.dq),
         ] {
             if column == Column::Dq && !query {
@@ -650,7 +650,7 @@ impl<'a> Group<'a> {
             lists.dq.resize(lists.size.len(), 0);
         }
         if lists.ends.len() != rows
-            || lists.dt.len() != lists.size.len()
+            || lists.dr.len() != lists.size.len()
             || lists.dq.len() != lists.size.len()
         {
             let reason = "its lists of blocks do not fit to each other";

@@ -235,7 +235,7 @@ fn strand(strand: Strand) -> &'static [u8] {
 
 impl Format {
     fn header(self, species: &[&str]) -> Option<String> {
-        const PLACE: &str = "#t_name\tt_start\tt_end\tname";
+        const PLACE: &str = "#r_name\tr_start\tr_end\tname";
         match self {
             Format::Table => Some(format!(
                 "{PLACE}\tspecies\tstate\taligned\tcovered\tchains\tid\tscore\tq_name\tq_start\tq_end\tq_strand"
@@ -285,7 +285,7 @@ impl Format {
                         .iter()
                         .take_while(|s| (s.place, s.chain) == key)
                     {
-                        begin(out, stretch.t_start, stretch.t_start + stretch.size)?;
+                        begin(out, stretch.r_start, stretch.r_start + stretch.size)?;
                         out.text(b"\t")?;
                         out.text(species.as_bytes())?;
                         out.text(b"\t")?;
