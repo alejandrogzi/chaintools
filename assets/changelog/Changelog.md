@@ -23,9 +23,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or their mean in windows, as a bedGraph. 8 seconds for all of human and 38 sets,
   with less than 1 GB of memory.
 - **`sql`** asks a store in SQL, with DuckDB built in. Only with the feature `sql`,
-  which takes several minutes to build.
+  which takes several minutes to build. A table can be replaced while it is asked:
+  the answer is that of the files whose checksums were compared.
 - `table` feature, with `chaintools::table` for library users: `Writer`, `Table`,
-  `Store`, `Table::hits` and `Store::depth`.
+  `Store`, `Table::hits` and `Store::depth`. `Table::file` is the open file, for
+  programs that read it with another library.
 - `table::{TableReader, NetLayerReader, AlignedSegmentIter}` for library users,
   which give chains and alignments with bases at places of the reference without
   files in between, `cut_chain`, and with the feature `sequence` the modules

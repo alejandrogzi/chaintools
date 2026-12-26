@@ -8,6 +8,7 @@ use std::fs::File;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use bytes::{Buf, Bytes};
 use parquet::column::reader::ColumnReaderImpl;
@@ -62,10 +63,20 @@ pub enum Column {
 pub struct Table {
     path: PathBuf,
     file: File,
+    /// Its length and the time of its last change, before anything was read.
+    stamp: Stamp,
     metadata: ParquetMetaData,
     layer: Layer,
     /// The checksums of the comments and of each column of each group.
     sums: Vec<u32>,
+}
+
+/// What is different after someone wrote into a file.
+type Stamp = (u64, Option<SystemTime>);
+
+fn stamp(file: &File) -> std::io::Result<Stamp> {
+    let metadata = file.metadata()?;
+    Ok((metadata.len(), metadata.modified().ok()))
 }
 
 /// The blocks of some rows.
@@ -112,12 +123,14 @@ impl Table {
     pub fn open(path: &Path) -> Result<Self, ChainError> {
         let error = at(path);
         let file = File::open(path).map_err(|error| table_error(path, error))?;
+        let stamp = stamp(&file).map_err(|error| table_error(path, error))?;
         let metadata = ParquetMetaDataReader::new()
             .parse_and_finish(&Whole(&file))
             .map_err(&error)?;
         let mut table = Table {
             path: path.to_owned(),
             file,
+            stamp,
             metadata,
             layer: Layer::Chains,
             sums: Vec::new(),
@@ -227,6 +240,18 @@ impl Table {
     /// The file.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// The open file, which is the one that all functions here read. By now another
+    /// can have its path: a [`Writer`](super::Writer) replaces a table as a whole.
+    pub fn file(&self) -> &File {
+        &self.file
+    }
+
+    /// Whether nobody has written into the file since it was opened. This is also so
+    /// if another file has taken its path.
+    pub fn is_unchanged(&self) -> bool {
+        stamp(&self.file).is_ok_and(|stamp| stamp == self.stamp)
     }
 
     /// What it has: all chains, or those of a net.

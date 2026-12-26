@@ -186,7 +186,7 @@ chaintools convert --to maf --kent-compat --layer net --species mm39 -c store \
   -r hg38.2bit -q mm39.2bit --reference-prefix hg38. --query-prefix mm39. -o hg38.mm39.sing.maf
 ```
 
-Each layer is written to a file beside it, which then takes its place. So two programs can write different species or layers at the same time, and one that reads sees the old table or the new one. Only `sql` opens a table twice: if it is replaced in between, the question can end with an error and has to be asked again.
+Each layer is written to a file beside it, which then takes its place. So two programs can write different species or layers at the same time, and one that reads sees the old table or the new one, `sql` too. A table that a copy program writes over in place has no such protection: copy it to another name in the same folder first and then rename it.
 
 `--net-info` is a text with tabs. After the names of the columns come the lines of the net that start with `#`, and then each line has the number of the chain in the input from 0, its id, `net_level`, `syn_class` as a word or `.`, `is_rbest` as `1`, `0` or `.`, and `fill_score`.
 

@@ -43,4 +43,4 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: cargo test
-        run: cargo test --all-features --test table --manifest-path=Cargo.toml
+        run: cargo test --all-features --bin chaintools --test table --test net --manifest-path=Cargo.toml

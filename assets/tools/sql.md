@@ -147,6 +147,8 @@ With `--layer net` the views show the [parts of chains that a net uses](convert.
 
 DuckDB does not know the checksums of a table, so `sql` reads all tables that it asks once and compares them first. A damaged table is an error. For many questions to large tables on a slow disk, `--no-verify` leaves this out.
 
+The answer is that of the tables as they were when `sql` opened them, also if `chaintools convert` or another program puts a new table in the place of one meanwhile. On Linux DuckDB reads the very files that were compared. Elsewhere it can only open them by their names: then `sql` looks after the question whether the files are still the same, asks again if not, and gives up with an error after five times. A table that is written over in place while it is asked is an error.
+
 ## First steps
 
 | To | Ask |

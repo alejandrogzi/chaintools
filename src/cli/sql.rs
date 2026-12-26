@@ -2,16 +2,17 @@
 // Distributed under the terms of the Apache License, Version 2.0.
 
 use std::error::Error;
-use std::io::{BufRead, Write};
+use std::fs::{File, Metadata};
+use std::io::{self, BufRead, BufWriter, Seek, Write};
 use std::path::{Path, PathBuf};
 
-use chaintools::table::{Layer, Store};
+use chaintools::table::{Layer, Store, Table};
 use clap::Args;
 use duckdb::arrow::util::display::{ArrayFormatter, FormatOptions};
 use duckdb::core::{DataChunkHandle, LogicalTypeHandle, LogicalTypeId};
 use duckdb::vscalar::{ScalarFunctionSignature, VScalar};
 use duckdb::vtab::arrow::WritableVector;
-use duckdb::{Config, Connection};
+use duckdb::{ArrowStream, Config, Connection};
 
 use super::CliError;
 use super::output::{CompressArgs, threads};
@@ -68,87 +69,244 @@ pub struct SqlArgs {
     question: Option<String>,
 }
 
+/// How often tables are asked at most where DuckDB can only open them by their names
+/// and another program replaces one meanwhile.
+const TRIES: usize = 5;
+
 /// Runs the sql subcommand.
 pub fn run<R: BufRead, W: Write>(
     args: SqlArgs,
     stdin: &mut R,
     stdout: &mut W,
 ) -> Result<(), CliError> {
-    let encoding = args.compression.encoding(args.output.as_deref())?;
-    // This also sees that they are tables and against the same reference.
-    let store = args.places.open()?;
-    let named = args.places.places(&store)?;
-    args.places.check_output(&store, args.output.as_deref())?;
-    if !args.no_verify {
-        // DuckDB does not know the checksums, and a changed byte can give it another
-        // answer without an error.
-        let mut tables = store.species.iter();
-        tables.try_for_each(|(_, table)| table.verify())?;
-    }
-    let question = match args.question {
-        Some(question) => question,
-        None => {
-            let mut question = String::new();
-            stdin.read_to_string(&mut question)?;
-            question
-        }
-    };
-    log::info!(
-        "sql: store={}, species={}",
-        args.places.store.display(),
-        store.species.len()
-    );
+    ask(args, stdin, stdout, descriptor, || ())
+}
 
-    let named = args.places.is_somewhere().then_some(&named);
-    let database = open(&store, args.memory.as_deref(), named).map_err(error)?;
-    let mut statement = database
-        .prepare(&question)
-        .map_err(|problem| match problem {
-            duckdb::Error::DuckDBFailure(_, None) => {
-                CliError::Message("there is no statement in the question".to_owned())
-            }
-            problem => error(problem),
-        })?;
-    let batches = statement.stream_arrow([]).map_err(error)?;
-    let rows = encoding.write_to(args.output.as_deref(), stdout, |out| {
-        let schema = batches.get_schema();
-        let names: Vec<&str> = schema
-            .fields()
-            .iter()
-            .map(|field| field.name().as_str())
-            .collect();
-        writeln!(out, "{}", names.join("\t"))?;
-        let options = FormatOptions::new().with_null(".");
-        let mut rows = 0;
-        for batch in batches {
-            let batch = batch.map_err(error)?;
-            let columns = batch
-                .columns()
-                .iter()
-                .map(|column| ArrayFormatter::try_new(column, &options))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|problem| CliError::Message(problem.to_string()))?;
-            for row in 0..batch.num_rows() {
-                for (n, column) in columns.iter().enumerate() {
-                    let tab = if n > 0 { "\t" } else { "" };
-                    write!(out, "{tab}{}", column.value(row))?;
-                }
-                writeln!(out)?;
-            }
-            rows += batch.num_rows() as u64;
+/// `chaintools sql`. `way` gives the path by which DuckDB comes to the open file of a
+/// table, if there is one. `between` is called after the tables were checked and
+/// before DuckDB opens them, so that a test can replace them there.
+fn ask<R: BufRead, W: Write>(
+    args: SqlArgs,
+    stdin: &mut R,
+    stdout: &mut W,
+    way: impl Fn(&Table) -> Option<PathBuf>,
+    mut between: impl FnMut(),
+) -> Result<(), CliError> {
+    let output = args.output.as_deref();
+    let encoding = args.compression.encoding(output)?;
+    let mut question = args.question.clone();
+    for _ in 0..TRIES {
+        // This also sees that they are tables and against the same reference.
+        let store = args.places.open()?;
+        let named = args.places.places(&store)?;
+        args.places.check_output(&store, output)?;
+        if !args.no_verify {
+            // DuckDB does not know the checksums, and a changed byte can give it
+            // another answer without an error.
+            let mut tables = store.species.iter();
+            tables.try_for_each(|(_, table)| table.verify())?;
         }
-        Ok(rows)
-    })?;
-    super::log_summary("sql", &[("rows", rows)]);
-    Ok(())
+        if question.is_none() {
+            let mut text = String::new();
+            stdin.read_to_string(&mut text)?;
+            question = Some(text);
+        }
+        let question = question.as_deref().unwrap_or_default();
+        log::info!(
+            "sql: store={}, species={}",
+            args.places.store.display(),
+            store.species.len()
+        );
+        between();
+
+        // DuckDB opens the tables again, more than once, and another program can put
+        // a new one at the path at any time. The answer has to be that of the files
+        // that were checked, which `store` holds open until the last row is written.
+        let tables = || store.species.iter().map(|(_, table)| table);
+        let ways: Option<Vec<PathBuf>> = tables().map(&way).collect();
+        let by_name = ways.is_none();
+        let paths = ways.unwrap_or_else(|| tables().map(|table| table.path().into()).collect());
+        let asked = Asked {
+            store: &store,
+            paths: &paths,
+            places: args.places.is_somewhere().then_some(&named),
+            memory: args.memory.as_deref(),
+        };
+        let rows = if by_name {
+            let mut answer = BufWriter::new(scratch_file()?);
+            let rows = asked.answer(question, |rows| write_rows(rows, &mut answer));
+            if !tables().all(is_at_its_path) {
+                log::info!("sql: a table was replaced meanwhile, so all are asked again");
+                continue;
+            }
+            let rows = rows?;
+            // This also writes what is in the buffer.
+            answer.rewind()?;
+            let answer = answer.get_mut();
+            encoding.write_to(output, stdout, |out| {
+                io::copy(answer, out).map(|_| ()).map_err(Into::into)
+            })?;
+            rows
+        } else {
+            let rows = asked.answer(question, |rows| {
+                encoding.write_to(output, stdout, |out| write_rows(rows, out))
+            });
+            if let Some(table) = tables().find(|table| !table.is_unchanged()) {
+                return Err(CliError::Message(format!(
+                    "{} was written to while it was asked, so the answer can be wrong. A table \
+                     has to be replaced as a whole, as `chaintools convert` does",
+                    table.path().display()
+                )));
+            }
+            rows?
+        };
+        super::log_summary("sql", &[("rows", rows)]);
+        return Ok(());
+    }
+    Err(CliError::Message(format!(
+        "{}: a table was replaced each of the {TRIES} times that they were asked",
+        args.places.store.display()
+    )))
+}
+
+/// The path of the open file of a table, whichever file has its name by now.
+#[cfg(target_os = "linux")]
+fn descriptor(table: &Table) -> Option<PathBuf> {
+    use std::os::fd::AsRawFd;
+    let path = PathBuf::from(format!("/proc/self/fd/{}", table.file().as_raw_fd()));
+    // `/proc` need not be there in a container.
+    is_at(table, &path).then_some(path)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn descriptor(_: &Table) -> Option<PathBuf> {
+    None
+}
+
+/// Whether the file with the name of the table is still the open one, as it was then.
+fn is_at_its_path(table: &Table) -> bool {
+    table.is_unchanged() && is_at(table, table.path())
+}
+
+/// Whether `path` leads to the open file of a table.
+fn is_at(table: &Table, path: &Path) -> bool {
+    // While it is open no other file can have its number.
+    #[cfg(unix)]
+    let identity = |file: &Metadata| {
+        use std::os::unix::fs::MetadataExt;
+        (file.dev(), file.ino())
+    };
+    #[cfg(not(unix))]
+    let identity = |file: &Metadata| (file.len(), file.modified().ok());
+    match (table.file().metadata(), std::fs::metadata(path)) {
+        (Ok(open), Ok(there)) => identity(&open) == identity(&there),
+        _ => false,
+    }
+}
+
+/// A file that is gone as soon as it is closed.
+fn scratch_file() -> Result<File, CliError> {
+    let path = std::env::temp_dir().join(format!("chaintools-sql-{}.tsv", std::process::id()));
+    let mut options = File::options();
+    let file = options
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    std::fs::remove_file(&path)?;
+    Ok(file)
+}
+
+/// What DuckDB is asked about.
+struct Asked<'a> {
+    store: &'a Store,
+    /// Where DuckDB finds each table of the store.
+    paths: &'a [PathBuf],
+    places: Option<&'a Named>,
+    memory: Option<&'a str>,
+}
+
+impl Asked<'_> {
+    /// Gives the rows of the answer to `take`.
+    fn answer<T>(
+        &self,
+        question: &str,
+        take: impl FnOnce(ArrowStream<'_>) -> Result<T, CliError>,
+    ) -> Result<T, CliError> {
+        let answer = || {
+            let database = open(self).map_err(error)?;
+            let mut statement = database
+                .prepare(question)
+                .map_err(|problem| match problem {
+                    duckdb::Error::DuckDBFailure(_, None) => {
+                        CliError::Message("there is no statement in the question".to_owned())
+                    }
+                    problem => error(problem),
+                })?;
+            take(statement.stream_arrow([]).map_err(error)?)
+        };
+        answer().map_err(|error| match error {
+            CliError::Message(text) => CliError::Message(self.with_names(text)),
+            error => error,
+        })
+    }
+
+    /// A message of DuckDB with the names of the tables that it did not know.
+    fn with_names(&self, mut text: String) -> String {
+        let tables = self.store.species.iter().map(|(_, table)| table.path());
+        let mut paths: Vec<_> = self.paths.iter().zip(tables).collect();
+        // `/proc/self/fd/12` begins with the path of another.
+        paths.sort_by_key(|(path, _)| std::cmp::Reverse(path.as_os_str().len()));
+        for (path, table) in paths {
+            text = text.replace(&*path.to_string_lossy(), &table.to_string_lossy());
+        }
+        text
+    }
+}
+
+/// Writes the rows of an answer as text with tabs, and counts them.
+fn write_rows(batches: ArrowStream<'_>, out: &mut dyn Write) -> Result<u64, CliError> {
+    let schema = batches.get_schema();
+    let names: Vec<&str> = schema
+        .fields()
+        .iter()
+        .map(|field| field.name().as_str())
+        .collect();
+    writeln!(out, "{}", names.join("\t"))?;
+    let options = FormatOptions::new().with_null(".");
+    let mut rows = 0;
+    for batch in batches {
+        let batch = batch.map_err(error)?;
+        let columns = batch
+            .columns()
+            .iter()
+            .map(|column| ArrayFormatter::try_new(column, &options))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|problem| CliError::Message(problem.to_string()))?;
+        for row in 0..batch.num_rows() {
+            for (n, column) in columns.iter().enumerate() {
+                let tab = if n > 0 { "\t" } else { "" };
+                write!(out, "{tab}{}", column.value(row))?;
+            }
+            writeln!(out)?;
+        }
+        rows += batch.num_rows() as u64;
+    }
+    Ok(rows)
 }
 
 fn error(error: duckdb::Error) -> CliError {
     CliError::Message(error.to_string())
 }
 
-/// A database in memory with the views of the store, or of what it has at `places`.
-fn open(store: &Store, memory: Option<&str>, places: Option<&Named>) -> duckdb::Result<Connection> {
+/// A database in memory with the views of the store, or of what it has at the places.
+fn open(asked: &Asked) -> duckdb::Result<Connection> {
+    let &Asked {
+        store,
+        paths,
+        places,
+        memory,
+    } = asked;
     // What does not fit into the memory allowed goes there. DuckDB removes it.
     let spill = std::env::temp_dir().join(format!("chaintools-sql-{}", std::process::id()));
     let config = Config::default().with("temp_directory", spill.to_string_lossy())?;
@@ -162,11 +320,12 @@ fn open(store: &Store, memory: Option<&str>, places: Option<&Named>) -> duckdb::
     let tables: Vec<String> = store
         .species
         .iter()
-        .map(|(name, table)| {
+        .zip(paths)
+        .map(|((name, _), path)| {
             format!(
                 "SELECT {} AS species, * FROM read_parquet({}, hive_partitioning = false)",
                 quoted(name),
-                quoted(&plain(table.path()))
+                quoted(&plain(path))
             )
         })
         .collect();
@@ -340,5 +499,116 @@ impl VScalar for BlockStarts {
             vec![number(), list(), list()],
             LogicalTypeHandle::list(&number()),
         )]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use chaintools::StreamingReader;
+    use chaintools::table::{Part, Writer};
+    use clap::Parser;
+
+    use super::*;
+
+    #[derive(Parser)]
+    struct Command {
+        #[command(flatten)]
+        args: SqlArgs,
+    }
+
+    /// Replaces the table at `path` as `convert` does, by one with so many chains.
+    fn put(path: &Path, chains: u32) {
+        let mut part = Part::default();
+        let text = "chain 5 chr1 300000 + 10 40 q 500 + 0 30 1\n10\t5\t5\n15\n\n";
+        for _ in 0..chains {
+            let mut reader = StreamingReader::new(text.as_bytes());
+            let header = reader.next_header().unwrap().unwrap();
+            let blocks = reader.read_blocks(header.offset).unwrap();
+            part.chain(&header, &blocks).unwrap();
+        }
+        let mut writer = Writer::new(Layer::Chains);
+        writer.add(part);
+        writer.finish(path).unwrap();
+    }
+
+    /// Whatever happens to the table after it was checked, there is the answer of a
+    /// checked table or an error.
+    #[test]
+    fn the_answer_is_that_of_a_checked_table() {
+        let dir = std::env::temp_dir().join(format!("chaintools-sql-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (path, other) = (dir.join("a.parquet"), dir.join("b.parquet"));
+        put(&other, 700);
+        let other_bytes = fs::read(&other).unwrap();
+        type Way = fn(&Table) -> Option<PathBuf>;
+        let by_name: Way = |_| None;
+        // Asks a table of 3 chains that `change` changes after each check.
+        let ask = |way: Way, change: &dyn Fn(u32)| {
+            put(&path, 3);
+            let store = path.to_string_lossy();
+            let question = "SELECT count(*)::INT AS n, sum(r_end)::INT AS ends FROM chains";
+            let args = ["sql", "-s", &store, question];
+            let args = Command::try_parse_from(args).unwrap().args;
+            let (mut out, mut times) = (Vec::new(), 0);
+            let between = || {
+                times += 1;
+                change(times);
+            };
+            let done = super::ask(args, &mut io::empty(), &mut out, way, between);
+            let out = String::from_utf8(out).unwrap();
+            (done.map(|()| out).map_err(|error| error.to_string()), times)
+        };
+        let answer = |chains: u32| Ok(format!("n\tends\n{chains}\t{}\n", chains * 40));
+        let replaced = |times| put(&path, 1000 + times);
+
+        assert_eq!(ask(by_name, &|_| ()), (answer(3), 1));
+        // Replaced once: the table that is there now was checked too.
+        let once = |times| {
+            if times == 1 {
+                replaced(times)
+            }
+        };
+        assert_eq!(ask(by_name, &once), (answer(1001), 2));
+        let (always, times) = ask(by_name, &replaced);
+        assert!(always.unwrap_err().contains("was replaced each of the 5"));
+        assert_eq!(times, 5);
+        let scratch = format!("chaintools-sql-{}.tsv", std::process::id());
+        assert!(!std::env::temp_dir().join(scratch).exists());
+        // Written over in place: the same file, but not what was checked.
+        let write = |_| fs::write(&path, &other_bytes).unwrap();
+        assert_eq!(
+            ask(by_name, &|n| if n == 1 {
+                write(n)
+            }),
+            (answer(700), 2)
+        );
+        if cfg!(target_os = "linux") {
+            assert_eq!(ask(descriptor, &|_| ()), (answer(3), 1));
+            assert_eq!(ask(descriptor, &replaced), (answer(3), 1));
+            assert_eq!(Table::open(&path).unwrap().rows(), 1001);
+            assert_eq!(
+                ask(descriptor, &|_| fs::remove_file(&path).unwrap()).0,
+                answer(3)
+            );
+            let (written, times) = ask(descriptor, &write);
+            assert!(written.unwrap_err().contains("a.parquet was written to"));
+            assert_eq!(times, 1);
+        }
+
+        // Messages have the names of the tables, not the numbers of open files.
+        let tables = [&path, &other].map(|path| (String::new(), Table::open(path).unwrap()));
+        let asked = Asked {
+            store: &Store {
+                species: tables.into(),
+            },
+            paths: &["/proc/self/fd/1".into(), "/proc/self/fd/12".into()],
+            places: None,
+            memory: None,
+        };
+        let text = asked.with_names("/proc/self/fd/12, /proc/self/fd/1".to_owned());
+        assert_eq!(text, format!("{}, {}", other.display(), path.display()));
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
