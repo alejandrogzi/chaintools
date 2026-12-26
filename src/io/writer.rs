@@ -8,7 +8,7 @@ use crate::{Block, ChainError, OwnedChain, OwnedChainHeader, Strand};
 /// Writes a chain in dense format to a writer.
 ///
 /// Writes the chain header followed by block lines in the dense format:
-/// `size [dt dq]` on each line, where dt and dq are only written for non-final blocks.
+/// `size [dr dq]` on each line, where dr and dq are only written for non-final blocks.
 ///
 /// # Arguments
 ///
@@ -76,7 +76,7 @@ pub fn write_chain_dense_with_id<W: Write>(
 /// Writes a chain header line.
 ///
 /// Writes the "chain" header line with all chain metadata in the standard format:
-/// `chain score tName tSize tStrand tStart tEnd qName qSize qStrand qStart qEnd id`
+/// `chain score rName rSize rStrand rStart rEnd qName qSize qStrand qStart qEnd id`
 ///
 /// # Arguments
 ///
@@ -151,7 +151,7 @@ where
 
 /// Writes block lines in dense format.
 ///
-/// Writes each block on its own line: `size [dt dq]` where dt (reference gap)
+/// Writes each block on its own line: `size [dr dq]` where dr (reference gap)
 /// and dq (query gap) are only included for non-final blocks. Adds a blank
 /// line after the last block.
 ///

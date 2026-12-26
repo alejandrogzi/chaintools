@@ -129,7 +129,7 @@ pub(crate) fn is_blank(line: &[u8]) -> bool {
 
 /// Parses a chain header line into ChainMeta.
 ///
-/// Parses the chain header format: "chain score tName tSize tStrand tStart tEnd qName qSize qStrand qStart qEnd id"
+/// Parses the chain header format: "chain score rName rSize rStrand rStart rEnd qName qSize qStrand qStart qEnd id"
 /// and extracts all the metadata with byte ranges for name fields.
 ///
 /// # Arguments
@@ -190,11 +190,11 @@ pub(crate) fn parse_header_with_default_id(
     }
 
     let score = parse_i64_token(&mut cursor, line, offset, "score")?;
-    let reference_name = parse_range_token(&mut cursor, offset, "tName")?;
-    let reference_size = parse_u32_token(&mut cursor, line, offset, "tSize")?;
-    let reference_strand = parse_strand_token(&mut cursor, line, offset, "tStrand")?;
-    let reference_start = parse_u32_token(&mut cursor, line, offset, "tStart")?;
-    let reference_end = parse_u32_token(&mut cursor, line, offset, "tEnd")?;
+    let reference_name = parse_range_token(&mut cursor, offset, "rName")?;
+    let reference_size = parse_u32_token(&mut cursor, line, offset, "rSize")?;
+    let reference_strand = parse_strand_token(&mut cursor, line, offset, "rStrand")?;
+    let reference_start = parse_u32_token(&mut cursor, line, offset, "rStart")?;
+    let reference_end = parse_u32_token(&mut cursor, line, offset, "rEnd")?;
 
     let query_name = parse_range_token(&mut cursor, offset, "qName")?;
     let query_size = parse_u32_token(&mut cursor, line, offset, "qSize")?;
@@ -348,9 +348,9 @@ pub(crate) fn parse_plain_block(text: &[u8]) -> Option<(Block, usize)> {
 
 /// Parses a chain block line into a Block struct.
 ///
-/// Parses block lines with format: "size [dt dq]" where dt and dq are optional
+/// Parses block lines with format: "size [dr dq]" where dr and dq are optional
 /// gap sizes on the reference and query sequences. In the Rust API they are exposed
-/// as `gap_reference` and `gap_query`. If dt/dq are missing, they default to 0.
+/// as `gap_reference` and `gap_query`. If dr/dq are missing, they default to 0.
 ///
 /// # Arguments
 ///
@@ -383,9 +383,9 @@ pub(crate) fn parse_plain_block(text: &[u8]) -> Option<(Block, usize)> {
 pub(crate) fn parse_block(line: &[u8], offset: usize) -> Result<Block, ChainError> {
     let mut cursor = TokenCursor::new(line);
     let size = parse_u32_token(&mut cursor, line, offset, "block size")?;
-    let maybe_dt = cursor.next();
-    if let Some((dt_s, dt_e)) = maybe_dt {
-        let gap_reference = parse_u32(&line[dt_s..dt_e], offset + dt_s, "dt")?;
+    let maybe_dr = cursor.next();
+    if let Some((dr_s, dr_e)) = maybe_dr {
+        let gap_reference = parse_u32(&line[dr_s..dr_e], offset + dr_s, "dr")?;
         let Some((dq_s, dq_e)) = cursor.next() else {
             return Err(ChainError::Format {
                 offset,

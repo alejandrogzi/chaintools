@@ -152,7 +152,7 @@ fn process_stream(
 /// are untouched.
 ///
 /// For a `+` query both sides walk forward, so block order is preserved and each
-/// block's `dt`/`dq` are exchanged. For a `-` query the new coordinates run
+/// block's `dr`/`dq` are exchanged. For a `-` query the new coordinates run
 /// opposite to the original traversal, so block order reverses; because gaps sit
 /// *between* blocks, the gap following a reversed block is the one recorded on
 /// its successor in the reversed list, not the one it carried itself.
@@ -298,7 +298,7 @@ mod tests {
 
     #[test]
     fn swaps_many_plus_blocks_exchanging_gaps() {
-        // Block order is preserved; each block's dt/dq are exchanged.
+        // Block order is preserved; each block's dr/dq are exchanged.
         assert_eq!(
             swap_text(PLUS_MANY_BLOCKS),
             "chain 4200 qry1 500 + 40 93 chr1 1000 + 10 63 9\n20\t1\t3\n10\t7\t5\n15\n\n"
@@ -318,7 +318,7 @@ mod tests {
     #[test]
     fn swaps_many_minus_blocks_reversing_block_order_and_gaps() {
         // Blocks reverse to 5, 3, 4; the gap after a reversed block is the one
-        // recorded on its successor in the reversed list, with dt/dq exchanged.
+        // recorded on its successor in the reversed list, with dr/dq exchanged.
         assert_eq!(
             swap_text(MINUS_MANY_BLOCKS),
             "chain 777 qry2 60 + 41 55 chr2 100 - 85 100 13\n5\t0\t2\n3\t2\t1\n4\n\n"

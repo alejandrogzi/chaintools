@@ -61,7 +61,7 @@ Output is tab-separated, grouped into sections:
   aligned bp, median blocks per chain, and global chromosome fragmentation
   (median/max reference chains→90%).
 - **GAPS** — within-chain gap bp on each side, gap-event types
-  (reference-only `dt>0,dq==0`, query-only `dt==0,dq>0`, dual `dt>0,dq>0`), and
+  (reference-only `dr>0,dq==0`, query-only `dr==0,dq>0`, dual `dr>0,dq>0`), and
   largest gaps.
 - **STRAND** — plus/minus chain and aligned-bp counts (query strand).
 - **SCORE** — sum of header scores and mean score per chain.

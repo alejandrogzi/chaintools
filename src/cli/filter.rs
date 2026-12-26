@@ -1032,8 +1032,8 @@ fn is_haplotype(name: &[u8]) -> bool {
 
 /// Writes a chain from blocks with absolute coordinates.
 ///
-/// Dense format is `size dt dq` on each line, long format is
-/// `tStart qStart size dt dq`. The last block has no gaps.
+/// Dense format is `size dr dq` on each line, long format is
+/// `rStart qStart size dr dq`. The last block has no gaps.
 ///
 /// # Arguments
 ///

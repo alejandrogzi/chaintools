@@ -246,24 +246,27 @@ println!("Index contains {} chains", index.len());
 Chain files use the following format:
 
 ```
-chain score tName tSize tStrand tStart tEnd qName qSize qStrand qStart qEnd id
+chain score rName rSize rStrand rStart rEnd qName qSize qStrand qStart qEnd id
 size
-[dt dq]
+[dr dq]
 size
-[dt dq]
+[dr dq]
 ...
 (blank line)
 ```
 
 Where:
 - `score`: Alignment score (signed 64-bit integer)
-- `tName`, `qName`: Reference and query sequence names
-- `tSize`, `qSize`: Reference and query sequence lengths
-- `tStrand`, `qStrand`: Strand orientation (+ or -)
-- `tStart`, `tEnd`, `qStart`, `qEnd`: Alignment coordinates
+- `rName`, `qName`: Reference and query sequence names
+- `rSize`, `qSize`: Reference and query sequence lengths
+- `rStrand`, `qStrand`: Strand orientation (+ or -)
+- `rStart`, `rEnd`, `qStart`, `qEnd`: Alignment coordinates
 - `id`: Chain identifier
 - `size`: Length of aligned region in bases
-- `dt`, `dq`: Optional gap sizes on the reference and query sequences
+- `dr`, `dq`: Optional gap sizes on the reference and query sequences
+
+These names are those of chaintools. The files are the same as UCSC's, whose
+description says target for the reference: `tName`, `tStart`, `dt`.
 
 In the Rust API, block gap fields are exposed as `gap_reference` and
 `gap_query`.

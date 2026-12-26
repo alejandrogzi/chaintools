@@ -51,7 +51,7 @@ cat input.chain | chaintools swap > swapped.chain
 ## Behavior
 
 - The old query becomes the new reference, always on `+`; the old reference becomes the new query and keeps the original query strand.
-- For a `+` query, block order is preserved and each block's `dt`/`dq` are exchanged.
+- For a `+` query, block order is preserved and each block's `dr`/`dq` are exchanged.
 - For a `-` query, both new header intervals are derived from the chromosome sizes and block order is reversed. Because gaps sit *between* blocks, the gap following a reversed block is the one recorded on its successor in the reversed list.
 - Score and chain ID are preserved.
 - Output order matches input order; nothing is sorted implicitly. Pipe into `chaintools sort` if you need sorted output.
