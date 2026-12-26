@@ -19,3 +19,11 @@ axtToMaf -tPrefix=ref. -qPrefix=qry. net.sorted.axt r.sizes q.sizes net.maf
 `net.chain`. `netools subset
 --split-on-insert --rbest-net rbest.net --net-info net.tsv` wrote it, with the net
 that the commands of `doRecipBest.pl` make of the same chains.
+
+`ties.chain` has the first 20 chains of `in.chain`, each followed by its first block as
+a chain of its own, so that alignments begin at the same place:
+
+```bash
+chainToAxt -maxGap=100 ties.chain r.2bit q.2bit stdout | axtSort stdin stdout |
+  axtToMaf -tPrefix=ref. -qPrefix=qry. stdin r.sizes q.sizes ties.maf
+```

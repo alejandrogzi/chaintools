@@ -147,6 +147,31 @@ fn the_maf_is_that_of_the_ucsc_programs() {
     assert_eq!(levels, BTreeSet::from([1, 2]));
 }
 
+/// No two chains of a net begin at one place, but those of other files can.
+#[test]
+fn alignments_with_the_same_start_are_in_the_order_of_axtsort() {
+    let dir = data("net-ties");
+    let wanted = fs::read(dir.0.join("ties.maf")).unwrap();
+    let rows = wanted.split(|&byte| byte == b'\n');
+    let starts = rows.filter(|line| line.starts_with(b"s ref."));
+    let starts: Vec<(&[u8], &[u8])> = starts
+        .map(|line| {
+            let mut fields = line
+                .split(|&byte| byte == b' ')
+                .filter(|field| !field.is_empty());
+            (fields.nth(1).unwrap(), fields.next().unwrap())
+        })
+        .collect();
+    assert_eq!(starts.len(), 50);
+    assert!(starts.windows(2).filter(|two| two[0] == two[1]).count() >= 10);
+    dir.done("convert --to table -c ties.chain -o ties.parquet", None);
+    for input in ["ties.chain", "ties.parquet"] {
+        let options = "convert --to maf --kent-compat";
+        let found = dir.done(&format!("{options} {PREFIXES} {GENOMES} -c {input}"), None);
+        assert!(found == wanted, "{input}");
+    }
+}
+
 #[test]
 fn the_layer_keeps_the_chains_and_what_the_net_says() {
     let dir = data("net-layer");
