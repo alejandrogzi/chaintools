@@ -182,6 +182,16 @@ chr11  121973369  69480614  69480688  -  chr17  83257441  7673534  7673608  61  
 
 `--to maf --kent-compat` writes MAF as `netToAxt | axtSort | axtToMaf` do, the input of `multiz` and `roast`. For that the store also takes the parts of the chains that a net uses, as a second table of a species, which `--layer net` asks in `query`, `depth`, `sql` and `convert`: see [the net layer](https://github.com/alejandrogzi/chaintools/blob/master/assets/tools/convert.md#the-net-layer).
 
+## Chains by way of a third genome
+
+With the chains from A to B and from B to C, `compose` makes those from A to C, without another alignment:
+
+```bash
+chaintools compose mm10.mm39.chain mm39.hg38.chain -o mm10.hg38.chain
+```
+
+See [its page](https://github.com/alejandrogzi/chaintools/blob/master/assets/tools/compose.md) for the rules, and for `--score`.
+
 ## Benchmarks
 
 <div align="center">

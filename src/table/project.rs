@@ -517,6 +517,8 @@ struct Span {
 /// the same level has something of this or a higher level between them. If nothing at
 /// all lies between them, a chain is missing, and it is not known which.
 fn gaps_with_fills(mut parts: Vec<Span>) -> Vec<Gap> {
+    /// These bases are in the lower fill, and no upper one says what they are.
+    const NOT_KNOWN: u8 = 0;
     parts.sort_unstable_by_key(|part| part.reference);
     // Of the bases between each part and the next, what they are in.
     let mut states = vec![ABSENT; parts.len()];
@@ -528,7 +530,10 @@ fn gaps_with_fills(mut parts: Vec<Span>) -> Vec<Gap> {
         open.truncate(keep);
         if let Some(before) = open.pop_if(|other| parts[*other].level == part.level) {
             let upper = &parts[before];
-            if held && upper.fill == part.fill && upper.query.1 <= part.query.0 {
+            let is_same = upper.fill == part.fill && upper.query.1 <= part.query.0;
+            if is_same && !held {
+                states[before] = NOT_KNOWN;
+            } else if is_same {
                 // What is in a gap of an inner fill has its state already.
                 let between = states[before..n].iter_mut();
                 let not_known = between.filter(|state| **state == ABSENT);
@@ -545,7 +550,7 @@ fn gaps_with_fills(mut parts: Vec<Span>) -> Vec<Gap> {
             end: two[1].reference.0,
             state,
         })
-        .filter(|gap| gap.state != ABSENT && gap.start < gap.end)
+        .filter(|gap| ![ABSENT, NOT_KNOWN].contains(&gap.state) && gap.start < gap.end)
         .collect()
 }
 
@@ -599,6 +604,12 @@ mod tests {
             end,
             state: UNALIGNED,
         };
+        assert_eq!(gaps_with_fills(parts), [gap(10, 30), gap(60, 90)]);
+
+        // Nor if this gap is of a fill that lies in the gap of another.
+        let mut parts = upper();
+        parts.push(part((30, 40), (100, 110), 2, 8));
+        parts.push(part((50, 60), (130, 140), 2, 8));
         assert_eq!(gaps_with_fills(parts), [gap(10, 30), gap(60, 90)]);
     }
 }
