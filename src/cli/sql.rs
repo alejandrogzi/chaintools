@@ -84,7 +84,7 @@ pub fn run<R: BufRead, W: Write>(
 
 /// `chaintools sql`. `way` gives the path by which DuckDB comes to the open file of a
 /// table, if there is one. `between` is called after the tables were checked and
-/// before DuckDB opens them, so that a test can replace them there.
+/// before DuckDB opens them, and when it is done, so that a test can replace them.
 fn ask<R: BufRead, W: Write>(
     args: SqlArgs,
     stdin: &mut R,
@@ -135,6 +135,7 @@ fn ask<R: BufRead, W: Write>(
         let rows = if by_name {
             let mut answer = BufWriter::new(scratch_file()?);
             let rows = asked.answer(question, |rows| write_rows(rows, &mut answer));
+            between();
             if !tables().all(is_at_its_path) {
                 log::info!("sql: a table was replaced meanwhile, so all are asked again");
                 continue;
@@ -151,6 +152,7 @@ fn ask<R: BufRead, W: Write>(
             let rows = asked.answer(question, |rows| {
                 encoding.write_to(output, stdout, |out| write_rows(rows, out))
             });
+            between();
             if let Some(table) = tables().find(|table| !table.is_unchanged()) {
                 return Err(CliError::Message(format!(
                     "{} was written to while it was asked, so the answer can be wrong. A table \
@@ -505,6 +507,7 @@ impl VScalar for BlockStarts {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::time::Duration;
 
     use chaintools::StreamingReader;
     use chaintools::table::{Part, Writer};
@@ -544,7 +547,8 @@ mod tests {
         let other_bytes = fs::read(&other).unwrap();
         type Way = fn(&Table) -> Option<PathBuf>;
         let by_name: Way = |_| None;
-        // Asks a table of 3 chains that `change` changes after each check.
+        // Asks a table of 3 chains. `change` is called behind each check (1, 3, ...)
+        // and behind each answer (2, 4, ...).
         let ask = |way: Way, change: &dyn Fn(u32)| {
             put(&path, 3);
             let store = path.to_string_lossy();
@@ -561,40 +565,52 @@ mod tests {
             (done.map(|()| out).map_err(|error| error.to_string()), times)
         };
         let answer = |chains: u32| Ok(format!("n\tends\n{chains}\t{}\n", chains * 40));
-        let replaced = |times| put(&path, 1000 + times);
-
-        assert_eq!(ask(by_name, &|_| ()), (answer(3), 1));
-        // Replaced once: the table that is there now was checked too.
-        let once = |times| {
-            if times == 1 {
-                replaced(times)
-            }
-        };
-        assert_eq!(ask(by_name, &once), (answer(1001), 2));
-        let (always, times) = ask(by_name, &replaced);
-        assert!(always.unwrap_err().contains("was replaced each of the 5"));
-        assert_eq!(times, 5);
-        let scratch = format!("chaintools-sql-{}.tsv", std::process::id());
-        assert!(!std::env::temp_dir().join(scratch).exists());
+        let replace = |time| put(&path, 1000 + time);
         // Written over in place: the same file, but not what was checked.
         let write = |_| fs::write(&path, &other_bytes).unwrap();
-        assert_eq!(
-            ask(by_name, &|n| if n == 1 {
-                write(n)
-            }),
-            (answer(700), 2)
-        );
+        // The same length, and perhaps other bytes.
+        let touch = |_| {
+            let file = fs::File::options().write(true).open(&path).unwrap();
+            let time = file.metadata().unwrap().modified().unwrap();
+            file.set_modified(time + Duration::from_secs(1)).unwrap();
+        };
+
+        assert_eq!(ask(by_name, &|_| ()), (answer(3), 2));
+        // Changed once: the table that is there now was checked too.
+        for (first, change, chains) in [
+            (1, &replace as &dyn Fn(u32), 1001),
+            (2, &replace, 1002),
+            (1, &write, 700),
+            (2, &write, 700),
+            (2, &touch, 3),
+        ] {
+            let once = |time| {
+                if time == first {
+                    change(time)
+                }
+            };
+            assert_eq!(ask(by_name, &once), (answer(chains), 4), "{first}");
+        }
+        let (always, times) = ask(by_name, &replace);
+        assert!(always.unwrap_err().contains("was replaced each of the 5"));
+        assert_eq!(times, 10);
+        let scratch = format!("chaintools-sql-{}.tsv", std::process::id());
+        assert!(!std::env::temp_dir().join(scratch).exists());
         if cfg!(target_os = "linux") {
-            assert_eq!(ask(descriptor, &|_| ()), (answer(3), 1));
-            assert_eq!(ask(descriptor, &replaced), (answer(3), 1));
-            assert_eq!(Table::open(&path).unwrap().rows(), 1001);
-            assert_eq!(
-                ask(descriptor, &|_| fs::remove_file(&path).unwrap()).0,
-                answer(3)
-            );
-            let (written, times) = ask(descriptor, &write);
-            assert!(written.unwrap_err().contains("a.parquet was written to"));
-            assert_eq!(times, 1);
+            assert_eq!(ask(descriptor, &|_| ()), (answer(3), 2));
+            assert_eq!(ask(descriptor, &replace), (answer(3), 2));
+            assert_eq!(Table::open(&path).unwrap().rows(), 1002);
+            let remove = |time| {
+                if time == 1 {
+                    fs::remove_file(&path).unwrap()
+                }
+            };
+            assert_eq!(ask(descriptor, &remove), (answer(3), 2));
+            for change in [&write as &dyn Fn(u32), &touch] {
+                let (written, times) = ask(descriptor, change);
+                assert!(written.unwrap_err().contains("a.parquet was written to"));
+                assert_eq!(times, 2);
+            }
         }
 
         // Messages have the names of the tables, not the numbers of open files.
