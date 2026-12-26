@@ -43,6 +43,7 @@ chaintools depth --store store --window 100 --region chr17 -o chr17.bedGraph
 |:---|:---|
 | `-s, --store <PATH>` | Folder with the tables, or a single `.parquet` file |
 | `--species <A,B,...>` | Only these species. By default all in the store |
+| `--layer <LAYER>` | `chains` (default): all chains of a species. `net`: the [parts that a net uses](convert.md#the-net-layer) |
 | `-r, --region <REGION>` | Only this sequence or region, as in [query](query.md). Can be given several times |
 | `-b, --bed <PATH>` | Only the places of a BED file, in its order |
 | `-w, --window <BASES>` | The mean of every window of so many bases, counted from the start of the sequence or place |

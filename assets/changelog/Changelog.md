@@ -26,6 +26,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   which takes several minutes to build.
 - `table` feature, with `chaintools::table` for library users: `Writer`, `Table`,
   `Store`, `Table::hits` and `Store::depth`.
+- `table::{TableReader, NetLayerReader, AlignedSegmentIter}` for library users,
+  which give chains and alignments with bases at places of the reference without
+  files in between, `cut_chain`, and with the feature `sequence` the modules
+  `seq::genome` and `seq::align`.
+- **`convert --to paf`** — chains as PAF lines with `AS:i:`, `cg:Z:` and `ci:i:`.
+  `--left-align canonical` puts gaps where `paffy left_align --canonical` does.
+- **Options for `convert --to maf`** — `--reference-prefix`, `--query-prefix`,
+  `--max-gap`, `--score-blocks`, `--sort-reference`, and `--kent-compat`, which
+  gives the bytes of `netToAxt | axtSort | axtToMaf` for chains that are cut to a
+  net. Without them the output is the same as before.
+- **`--region` and `--bed`** for `convert --to maf` and `--to paf`, from a chain
+  file or a table.
+- **The net layer** — a second table for each species, `net_chains.parquet`, with
+  the parts of its chains that a net uses, their level, type and score in the net
+  and whether they are reciprocal best. `convert --to table --layer net` writes it
+  from what `netools subset` writes, and `--layer net` asks it in `query`, `depth`,
+  `sql` and `convert`.
+- **`--region` and `--bed` for `sql`**, and the view `places`.
 - **BGZF and zstd output, chosen by the name** — every command that writes text
   compresses an output called `.gz` or `.bgz` as BGZF and one called `.zst` as
   zstd. `--compress none|gzip|zstd` overrides the name and compresses standard
@@ -74,7 +92,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`--all-features` now also builds DuckDB**, for `sql`. The guides, the Docker
   image and the tests name the features they need instead:
   `cli,gzip,zstd,bam,table`.
-- `convert` needs `--reference` and `--query` only for VCF, MAF and BAM.
+- `convert` needs `--reference` and `--query` only for VCF, MAF, PAF and BAM.
+- `convert --to maf` works on all threads and reads from a `.2bit` file only what
+  it needs. Its output is the same.
 - **The two sides of a chain are called reference and query everywhere**, never
   target. In `filter` the options are now `--reference-names`,
   `--min-reference-start` and so on, and `sort` has `--sort-by reference`. The old

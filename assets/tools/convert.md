@@ -28,15 +28,15 @@
 
 # chaintools convert
 
-Converts chain alignments to VCF, MAF, or BAM, or to a [table](#table) and back.
+Converts chain alignments to VCF, MAF, PAF, or BAM, or to a [table](#table) and back.
 
-A chain records alignment geometry but no bases, so both genomes are required for VCF, MAF and BAM.
+A chain records alignment geometry but no bases, so both genomes are required for VCF, MAF, PAF and BAM.
 
 ## Usage
 
 ```bash
 chaintools convert \
-  --to vcf|maf|bam \
+  --to vcf|maf|paf|bam \
   --reference reference.2bit-or-fasta \
   --query query.2bit-or-fasta \
   [--chain input.chain] \
@@ -46,11 +46,13 @@ chaintools convert \
 
 chaintools convert --to table --species NAME [--chain input.chain] --output store
 chaintools convert --to chain --species NAME --chain store [--output out.chain.gz]
+chaintools convert --to maf|paf --species NAME --chain store [--layer net] [--region chr17] \
+  --reference reference.2bit --query query.2bit [--output out.maf]
 ```
 
 If `--chain` is omitted, input is read from standard input. If `--output` is omitted, output is written to standard output. The output type is decided by `--to`, so there is one generic `--output` rather than a per-format flag.
 
-For VCF and MAF the name of the output decides about compression: `.gz` and `.bgz` are written as BGZF, `.zst` as zstd. `--compress` overrides it; see [compressed files](../usage/usage.md#compressed-files).
+For VCF, MAF and PAF the name of the output decides about compression: `.gz` and `.bgz` are written as BGZF, `.zst` as zstd. `--compress` overrides it; see [compressed files](../usage/usage.md#compressed-files).
 
 `--reference` and `--query` accept `.2bit`, `.fa`, `.fasta`, `.fna`, and compressed FASTA variants (`.gz`, `.bgz`, `.zst`).
 
@@ -75,6 +77,36 @@ Pairwise MAF, one stanza per continuously aligned segment.
 - A dual-sided gap ends the stanza and the next aligned block starts a new one, for the same reason as above.
 - Sequence text is verbatim, so soft-masking is preserved and stripping `-` reproduces the declared source interval exactly.
 - The reference row is `+`; the query row keeps the chain's strand, and its `start`/`size` are in that orientation, as MAF requires.
+
+These options change it:
+
+| Option | Meaning |
+|:---|:---|
+| `--reference-prefix`, `--query-prefix` | Text before the names, like `hg38.` |
+| `--max-gap <BASES>` | Also end a block at a longer gap |
+| `--score-blocks` | Each block has the score of its own bases, not that of its chain: HOXD70, 400 to open a gap and 30 for each base in it. A pair with `N` counts 0 |
+| `--sort-reference` | Sort the blocks as `axtSort` does. The chains of a file are all in memory for this, those of a table are not |
+| `--kent-compat` | All of these, with a gap of 100, in the layout of `axtToMaf` |
+| `--region`, `--bed` | Only these places of the reference. Chains are cut at their ends |
+
+With `--kent-compat` the output is that of `netToAxt | axtSort | axtToMaf`, byte for byte, if the chains are those that `netools subset --split-on-insert` (or `netChainSubset -splitOnInsert`) cut to a net. This is the input of `multiz` and `roast`:
+
+```bash
+chaintools convert --to maf --kent-compat -c net.chain -r hg38.2bit -q mm39.2bit \
+  --reference-prefix hg38. --query-prefix mm39. -o hg38.mm39.sing.maf
+```
+
+`netToAxt` passes on the lines of the net that start with `#`. The [net layer](#the-net-layer) has them, so they are in the MAF file too. A chain file does not have them: then only the blocks are the same, and the whole file if the net has no such lines.
+
+## PAF
+
+A line for each segment, as `lastz --format=paf:wfmash` writes them: 12 columns, then `AS:i:` (score, HOXD70), `cg:Z:` (with `=`, `X`, `I`, `D`) and `ci:i:` (id of the chain).
+
+- The query of the chain is the query of the PAF, and the reference its target. Positions of the query are on its plus strand.
+- A segment ends at a gap on both sides, and with `--max-gap` at a longer one.
+- `=` stands for the same letter, so also for two `N`. The mapping quality is 255, not known.
+- `--left-align canonical` puts each gap that can stand at several places where `paffy left_align --canonical` puts it, which is the same place for both strands. `AS:i:` stays the score before that.
+- The prefixes, `--sort-reference`, `--region` and `--bed` work as for MAF.
 
 ## BAM
 
@@ -114,9 +146,41 @@ The whole file is in memory while a table is written or turned back into chains.
 | `chain_r_start`, `chain_r_end`, `chain_q_start`, `chain_q_end` | The span of the whole chain |
 | `size`, `dr`, `dq` | The blocks as in a chain file: lists of their sizes and of the gaps behind them |
 
-Positions are as in chain files, those of the query on the strand of the chain. A tile inside a gap has a row without blocks; its `r_start` is where the next block begins, in a later tile. Comment lines, the version of the format and checksums of all columns are in the metadata of the file. `chaintools` reads only tables that it wrote itself: one that is damaged, or that another program has written again, is an error.
+Positions are as in chain files, those of the query on the strand of the chain. A tile inside a gap has a row without blocks; its `r_start` is where the next block begins, in a later tile. Comment lines, the version of the format and checksums of all columns and of the metadata itself are in the metadata of the file. `chaintools` reads only tables that it wrote itself: one that is damaged, or that another program has written again, is an error.
 
 A table is a little smaller than the chain file with gzip: 1.83 GB for 38 sets of human that take 1.99 GB as `.chain.gz` and 6.48 GB as text. A set with 218 MB of `.chain.gz` is converted in 2.3 seconds on 16 threads.
+
+### The net layer
+
+A net uses each base of the reference at most once, and most chains not at all. The parts of chains that it uses can be a second table of a species, `store/sp=mm39/net_chains.parquet`. [netools](https://github.com/alejandrogzi/netools) cuts them out and tells what the net says of each:
+
+```bash
+netools subset hg38.mm39.net hg38.mm39.all.chain.gz --split-on-insert \
+  --rbest-net hg38.mm39.rbest.net --net-info net.tsv -o net.chain
+chaintools convert --to table --layer net --species mm39 -c net.chain --net-info net.tsv -o store
+```
+
+The table has the columns above, with a "chain" for each part, and four more:
+
+| Column | Meaning |
+|:---|:---|
+| `net_level` | 1 at the top of the net, 2 in a gap of that, and so on |
+| `syn_class` | Type of the fill: 1 `top`, 2 `syn`, 3 `inv`, 4 `nonSyn`; 0 if the net has none |
+| `is_rbest` | Whether the part is in the reciprocal best net too; NULL if that is not known |
+| `fill_score` | Score of the whole fill, while `score` is that of the part |
+
+`id` is that of the chain, so parts of one chain share it. Two parts with the same base of the reference are an error, and so is a file whose lines are not those of the chains.
+
+`--layer net` asks this table instead of that of all chains, in `query`, `depth`, `sql` and in `convert --to maf|paf|chain`:
+
+```bash
+chaintools convert --to maf --kent-compat --layer net --species mm39 -c store \
+  -r hg38.2bit -q mm39.2bit --reference-prefix hg38. --query-prefix mm39. -o hg38.mm39.sing.maf
+```
+
+Each layer is written to a file beside it, which then takes its place. So two programs can write different species or layers at the same time, and one that reads sees the old table or the new one.
+
+`--net-info` is a text with tabs. After the names of the columns come the lines of the net that start with `#`, and then each line has the number of the chain in the input from 0, its id, `net_level`, `syn_class` as a word or `.`, `is_rbest` as `1`, `0` or `.`, and `fill_score`.
 
 ## Errors
 
@@ -124,4 +188,4 @@ Conversion fails clearly, rather than emitting partial or wrong records, on a mi
 
 ## Non-goals
 
-No liftover, PAF, SAM, AXT, PSL, BCF, tabix indexes, genotypes, full variant normalization, or local realignment inside chain gaps.
+No liftover, SAM, AXT, PSL, BCF, tabix indexes, genotypes, full variant normalization, or local realignment inside chain gaps.

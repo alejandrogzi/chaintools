@@ -168,6 +168,20 @@ The output has tabs between the columns; `-o result.tsv.gz` writes it to a file.
 
 `sql` is an extra feature, because it builds [DuckDB](https://duckdb.org) into the program: see the installation above. All else here works with the usual build.
 
+### 4. Get the alignments with their bases
+
+A chain has no bases. With both genomes, `convert` writes the alignments of a place as PAF or MAF:
+
+```bash
+chaintools convert --to paf --species mm39 --chain store --region chr17:7,673,535-7,673,608 \
+  --reference hg38.2bit --query mm39.2bit
+```
+```text
+chr11  121973369  69480614  69480688  -  chr17  83257441  7673534  7673608  61  74  255  AS:i:4772  cg:Z:2=2X11=1X8=1X8=1X6=1X2=1X9=1X3=1X3=2X1=1X7=1X1=  ci:i:52
+```
+
+`--to maf --kent-compat` writes MAF as `netToAxt | axtSort | axtToMaf` do, the input of `multiz` and `roast`. For that the store also takes the parts of the chains that a net uses, as a second table of a species, which `--layer net` asks in `query`, `depth`, `sql` and `convert`: see [the net layer](https://github.com/alejandrogzi/chaintools/blob/master/assets/tools/convert.md#the-net-layer).
+
 ## Benchmarks
 
 <div align="center">

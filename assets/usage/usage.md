@@ -105,6 +105,32 @@ for (species, table) in &store.species {
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
+With a net, the parts of the chains that it uses can be a second table, the
+[net layer](../tools/convert.md#the-net-layer), which `--layer net` asks instead of
+all chains. From it the alignments come one after the other, sorted and with their
+bases, without files in between (features `table` and `sequence`):
+
+```rust,no_run
+use chaintools::seq::align::{Genomes, KENT_MAX_GAP};
+use chaintools::seq::genome::Genome;
+use chaintools::table::{NetLayerReader, Place};
+
+let net = NetLayerReader::of_species("store".as_ref(), "mm39")?;
+let (reference, query) = (Genome::open("hg38.2bit")?, Genome::open("mm39.2bit")?);
+let genomes = Genomes { reference: &reference, query: &query };
+let place = Place { name: b"chr17".to_vec(), start: 7_668_420, end: 7_687_490 };
+for segment in net.segments(vec![place], genomes, Some(KENT_MAX_GAP)) {
+    let segment = segment?;
+    // The two rows are of the same length, with `-` in gaps.
+    println!("{} {}", segment.reference.start, segment.reference_row.len());
+}
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+`TableReader` does the same for all chains, `NetLayerReader::pieces` gives the parts
+of chains with what the net says of them, and `table::Writer::new(Layer::Net)` makes
+such a table in a program.
+
 ### Compressed Files
 
 Every command that writes text compresses it as the name of the output says:

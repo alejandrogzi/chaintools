@@ -47,6 +47,9 @@ chaintools sql --store store -o result.tsv.gz < question.sql
 |:---|:---|
 | `-s, --store <PATH>` | Folder with the tables, or a single `.parquet` file |
 | `--species <A,B,...>` | Only these species. By default all in the store |
+| `--layer <LAYER>` | `chains` (default): all chains of a species. `net`: the [parts that a net uses](convert.md#the-net-layer) |
+| `-r, --region <REGION>` | Only what touches this sequence or region, as in [query](query.md). Can be given several times |
+| `-b, --bed <PATH>` | Only what touches a place of a BED file |
 | `--memory <SIZE>` | Memory that DuckDB may use, like `8GB`. What does not fit goes to the folder for temporary files, which `TMPDIR` can name |
 | `-o, --output <PATH>` | Text with tabs, compressed if the name ends in `.gz`, `.bgz` or `.zst` |
 
@@ -128,6 +131,21 @@ Three things to know:
 - **Positions of the query are on its plus strand**, whatever `q_strand` says. The chain file counts them from the other end for `-`: 20 to 60 of 500 there is 440 to 480 here. Only `tiles` keeps them as in the file.
 - **A block that crosses a multiple of 131,072** on the reference is two rows of `blocks`. Sums of bases are right, counts of blocks a little too high. Blocks of 0 bases are left out.
 
+## Places and the net layer
+
+With `--region` or `--bed` the views have only the chains and blocks that touch a place, whole, and the view `places` has these places: `r_name`, `r_start`, `r_end`, `name`.
+
+With `--layer net` the views show the [parts of chains that a net uses](convert.md#the-net-layer) instead of all chains, so a "chain" is such a part. `chains` and `blocks` have five columns more:
+
+| Column | Meaning |
+|:---|:---|
+| `net_level` | 1 at the top of the net, 2 in a gap of that, and so on |
+| `syn_class`, `net_type` | Type of the fill in the net, as a number and as a word: `top`, `syn`, `inv`, `nonSyn` |
+| `is_rbest` | Whether the part is in the reciprocal best net too; NULL if that is not known |
+| `fill_score` | Score of the whole fill |
+
+DuckDB does not check the checksums of a table. The files of the net layer are checked before the question is asked, those of all chains, which are larger, are not; [`convert --to chain`](convert.md#table) does so.
+
 ## First steps
 
 | To | Ask |
@@ -199,6 +217,32 @@ chr16   205     153607710
 chr10   78      7418133
 chr17   44      3836090
 chr8    42      1996178
+```
+
+**The types of the net of mouse.** This needs the [net layer](convert.md#the-net-layer) of mouse in the store:
+
+```bash
+chaintools sql --store store --layer net "SELECT net_type, count(*) AS parts, sum(aligned) AS bases
+  FROM (SELECT chain, net_type, sum(r_end - r_start) AS aligned FROM blocks WHERE species = 'mm39' GROUP BY ALL)
+  GROUP BY net_type ORDER BY bases DESC"
+```
+```text
+net_type  parts  bases
+top       56514  880326381
+inv       12332  38423115
+nonSyn    46023  35524965
+syn       12865  7298940
+```
+
+**The blocks of mouse at the places of a BED file**, with `--bed`:
+
+```bash
+printf 'chr17\t7673534\t7673608\tTP53_exon9\n' > exon.bed
+chaintools sql --store store --species mm39 --bed exon.bed "SELECT r_name, r_start, r_end, q_name, q_start, q_end FROM blocks"
+```
+```text
+r_name  r_start  r_end    q_name  q_start   q_end
+chr17   7673519  7673630  chr11   69480592  69480703
 ```
 
 **The largest gaps in the best chain of mouse on chr21**, where human has sequence that this chain does not align. `lag` is the block before:
