@@ -57,6 +57,12 @@ pub struct AlignArgs {
     pub(super) bed: Option<PathBuf>,
 
     #[arg(
+        long = "strict-regions",
+        help = "With --region or --bed: fail if a place is on a sequence of the reference without any chain. By default nothing is there, which is no error. A sequence that the reference does not have is always an error."
+    )]
+    pub(super) strict_regions: bool,
+
+    #[arg(
         long = "reference-prefix",
         value_name = "TEXT",
         help = "For maf and paf: put this before the names of the reference sequences, like `hg38.`."
@@ -124,7 +130,7 @@ impl AlignArgs {
     /// The first option that is given but is not for this format.
     pub(super) fn unfit(&self, to: ConvertTarget) -> Option<&'static str> {
         use ConvertTarget::{Chain, Maf, Paf, Table};
-        let rows: [(&str, bool, &[ConvertTarget]); 11] = [
+        let rows: [(&str, bool, &[ConvertTarget]); 12] = [
             (
                 "--layer",
                 self.layer != LayerName::Chains,
@@ -133,6 +139,7 @@ impl AlignArgs {
             ("--net-info", self.net_info.is_some(), &[Table]),
             ("--region", !self.region.is_empty(), &[Maf, Paf]),
             ("--bed", self.bed.is_some(), &[Maf, Paf]),
+            ("--strict-regions", self.strict_regions, &[Maf, Paf]),
             (
                 "--reference-prefix",
                 self.reference_prefix.is_some(),
@@ -318,6 +325,10 @@ pub(super) fn convert<R: BufRead>(
     out: &mut dyn Write,
 ) -> Result<(), CliError> {
     let align = &args.align;
+    let source = match args.is_from_table() || align.has_places() {
+        true => Some(open_source(args, reference, stdin)?),
+        false => None,
+    };
     let layout = match args.to {
         ConvertTarget::Paf => Layout::Paf,
         _ if align.kent_compat => Layout::Kent,
@@ -346,8 +357,8 @@ pub(super) fn convert<R: BufRead>(
         records: 0,
     };
 
-    if args.is_from_table() || align.has_places() {
-        places(args, &mut output, stdin, out)?;
+    if let Some(source) = source {
+        convert_source(source, align, &mut output, out)?;
     } else if align.sorts() {
         let mut set = SegmentSet::default();
         output.chains = for_each_chain(args, stdin, |chain, offset| {
@@ -373,19 +384,28 @@ pub(super) fn convert<R: BufRead>(
 }
 
 #[cfg(feature = "table")]
-use super::table::convert_places as places;
+use super::table::{convert_source, open_source};
 
 #[cfg(not(feature = "table"))]
-fn places<R>(
+fn open_source<R>(
     _: &ConvertArgs,
-    _: &mut Output,
+    _: &Genome,
     _: &mut R,
-    _: &mut dyn Write,
-) -> Result<(), CliError> {
+) -> Result<std::convert::Infallible, CliError> {
     Err(CliError::Message(
         "tables, --region and --bed require chaintools to be built with the `table` feature"
             .to_owned(),
     ))
+}
+
+#[cfg(not(feature = "table"))]
+fn convert_source(
+    source: std::convert::Infallible,
+    _: &AlignArgs,
+    _: &mut Output,
+    _: &mut dyn Write,
+) -> Result<(), CliError> {
+    match source {}
 }
 
 #[cfg(test)]

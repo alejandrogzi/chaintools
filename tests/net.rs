@@ -932,6 +932,212 @@ fn writers_at_the_same_time_leave_a_whole_table() {
     assert_eq!(left, ["chains.parquet", "net_chains.parquet"]);
 }
 
+/// The same rule for every command: nothing is on a sequence without chains, and a
+/// name that the reference does not have is an error, if the reference is known.
+#[test]
+fn a_sequence_without_chains_is_no_error_and_a_wrong_name_is() {
+    let dir = data("net-regions");
+    let genome = Genome::open(dir.0.join("r.2bit")).unwrap();
+    let mut sizes = String::from("# name\tsize\n\n");
+    let mut fasta = String::new();
+    for (name, size) in genome.sequences().unwrap() {
+        let name = str::from_utf8(name).unwrap();
+        let mut bases = Vec::new();
+        genome.read(name.as_bytes(), 0..size, &mut bases).unwrap();
+        writeln!(fasta, ">{name}\n{}", str::from_utf8(&bases).unwrap()).unwrap();
+        writeln!(sizes, "{name}\t{size}\t77\t60\t61").unwrap();
+    }
+    for (name, size) in [("empty", 500), ("HLA:01:01", 70)] {
+        writeln!(fasta, ">{name}\n{}", "A".repeat(size)).unwrap();
+        writeln!(sizes, "{name} {size}\r").unwrap();
+    }
+    let write = |name: &str, text: &str| fs::write(dir.0.join(name), text).unwrap();
+    write("r.fa", &fasta);
+    write("r.sizes", &sizes);
+    write("empty.bed", "empty\t20\t70\tx\n");
+    write("wrong.bed", "chr1\t20\t70\tx\nwrong\t20\t70\ty\n");
+
+    let sql = "SELECT(count(*))FROM(FROM\tblocks)";
+    let mut commands = vec![
+        // The command, its output without any chain, and whether it asks a store.
+        ("query -s store", Some(1), true),
+        ("query -s store --layer net -f matrix", Some(1), true),
+        ("query -s store -f blocks", None, true),
+        ("query -s store -f chain", None, true),
+        ("depth -s store", None, true),
+        ("depth -s store -w 7", None, true),
+        ("convert --to paf -r r.fa -q q.2bit -c store", None, false),
+        (
+            "convert --to paf -r r.fa -q q.2bit -c in.chain",
+            None,
+            false,
+        ),
+        (
+            "convert --to maf -r r.fa -q q.2bit --layer net -c store",
+            None,
+            false,
+        ),
+        (
+            "convert --to maf --kent-compat -r r.fa -q q.2bit -c in.chain",
+            None,
+            false,
+        ),
+    ];
+    if cfg!(feature = "sql") {
+        commands.push(("sql -s store", None, true));
+    }
+    for (command, rows, asks) in commands {
+        let end = if command.starts_with("sql") {
+            format!(" {sql}")
+        } else {
+            String::new()
+        };
+        let run = |options: &str| {
+            let output = dir.run(&format!("{command} {options}{end}"), None);
+            let said = String::from_utf8(output.stderr).unwrap();
+            let text = String::from_utf8(output.stdout).unwrap();
+            (output.status.code().unwrap(), text, said)
+        };
+        let places = |place: &str| match (place.strip_suffix(".bed"), asks) {
+            (Some(_), _) => format!("--bed {place}"),
+            (None, _) => format!("--region {place}"),
+        };
+        // What is written if nothing is there, besides the line of a place.
+        let nothing = |text: &str, place: Option<(&str, u32, u32, &str)>| {
+            let mut lines: Vec<&str> = text.lines().collect();
+            if let (Some((name, start, end, label)), Some(_)) = (place, rows) {
+                let line = lines.pop().unwrap();
+                assert!(
+                    line.starts_with(&format!("{name}\t{start}\t{end}\t{label}\t")),
+                    "{line}"
+                );
+                assert!(
+                    line.contains("\tnone\t0\t0\t0\t.") || line.ends_with("\t."),
+                    "{line}"
+                );
+            }
+            let head = lines
+                .iter()
+                .all(|line| line.starts_with('#') || line.is_empty());
+            assert!(
+                head && lines.len() <= 3 || lines == ["count_star()", "0"],
+                "{command}: {text}"
+            );
+        };
+
+        // Sequences of the reference without any chain.
+        for sizes in ["r.fa", "r.sizes"] {
+            let known = if asks {
+                format!(" --reference-sizes {sizes}")
+            } else {
+                String::new()
+            };
+            for (place, at) in [
+                ("empty", ("empty", 0, 500, ".")),
+                ("empty:21-70", ("empty", 20, 70, ".")),
+                ("empty.bed", ("empty", 20, 70, "x")),
+                ("HLA:01:01", ("HLA:01:01", 0, 70, ".")),
+            ] {
+                let options = format!("{}{known}", places(place));
+                let (code, text, said) = run(&options);
+                assert_eq!(code, 0, "{command} {options}: {said}");
+                assert!(!said.contains("a sequence"), "{said}");
+                nothing(&text, Some(at));
+                let (code, text, said) = run(&format!("{options} --strict-regions"));
+                assert_eq!((code, text.as_str()), (1, ""), "{command} {options}");
+                assert!(
+                    said.contains(&format!("on a sequence {:?}", at.0)),
+                    "{said}"
+                );
+            }
+            for place in ["wrong", "wrong:1-9", "wrong.bed"] {
+                let options = format!("{}{known}", places(place));
+                let (code, text, said) = run(&options);
+                assert_eq!((code, text.as_str()), (1, ""), "{command} {options}");
+                assert!(said.contains("no sequence \"wrong\""), "{said}");
+            }
+        }
+        for wrong in [
+            "chr1:abc-def",
+            "chr1:9-2",
+            "chr1:0-9",
+            "chr1:7",
+            "chr1:",
+            ":1-5",
+            "",
+        ] {
+            let (code, text, said) = run(&format!("--region={wrong}"));
+            assert_eq!((code, text.as_str()), (1, ""), "{command} {wrong}");
+            assert!(
+                said.contains(&format!("{wrong:?}")),
+                "{command} {wrong}: {said}"
+            );
+        }
+
+        // One name with chains that is not hidden by one without.
+        let whole = |options: &str| {
+            let (code, text, said) = run(&format!("--region chr1{options}"));
+            assert_eq!(code, 0, "{said}");
+            (text, said.lines().count())
+        };
+        let (alone, silent) = whole(" --strict-regions");
+        let known = if asks { " --reference-sizes r.fa" } else { "" };
+        let (_, none, _) = run(&format!("--region empty{known}"));
+        assert!(
+            !alone.is_empty() && alone != none && silent == 0,
+            "{command}: {alone}"
+        );
+        if !asks {
+            assert_eq!(whole(" --region empty"), (alone, 0));
+            continue;
+        }
+        assert_eq!(
+            whole(" --region empty --region wrong"),
+            (alone, 1),
+            "{command}"
+        );
+        // The reference is not known: one word of warning.
+        for (place, at) in [
+            ("wrong", None),
+            ("wrong:21-70", Some(("wrong", 20, 70, "."))),
+        ] {
+            let (code, text, said) = run(&places(place));
+            assert_eq!((code, said.lines().count()), (0, 1), "{command}: {said}");
+            assert!(said.contains("WARN") && said.contains("on a sequence \"wrong\""));
+            nothing(&text, at);
+            let (code, text, _) = run(&format!("{} --strict-regions", places(place)));
+            assert_eq!((code, text.as_str()), (1, ""));
+        }
+    }
+
+    // Nothing is counted behind the end of a sequence.
+    let depth = |options: &str| {
+        let output = dir.run(&format!("depth -s store -w 900 {options}"), None);
+        let said = String::from_utf8(output.stderr).unwrap();
+        (String::from_utf8(output.stdout).unwrap(), said)
+    };
+    let (whole, _) = depth("-r chrUn_x");
+    assert!(whole.contains("\t2700\t3000\t"), "{whole}");
+    let (longer, said) = depth("-r chrUn_x:1-9000");
+    assert!(longer == whole && said.contains("beyond the end of the sequence, which has 3000"));
+
+    // The list of the sequences has to be one, and of this reference.
+    for (text, wanted) in [
+        ("chr1\t1000\nchr2\n", "x.sizes, line 2: "),
+        ("chr1\t1000\nchr2\t-5\n", "x.sizes, line 2: "),
+        ("chr1\t1000\nchr1\t1001\n", "line 2: another size for chr1"),
+        ("# nothing\n", "x.sizes has no sequences"),
+        (
+            "chr10\t2999\n",
+            "another reference than x.sizes: chr10 has 3000 bases for them and 2999",
+        ),
+    ] {
+        write("x.sizes", text);
+        let said = dir.error("query -s store -r chr10 --reference-sizes x.sizes", None);
+        assert!(said.contains(wanted), "{said}");
+    }
+}
+
 #[test]
 fn wrong_input_is_an_error() {
     let dir = data("net-errors");

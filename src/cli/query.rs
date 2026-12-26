@@ -160,8 +160,8 @@ pub fn run<W: Write>(args: QueryArgs, stdout: &mut W) -> Result<(), CliError> {
         }
         Ok(())
     })?;
-    if found == 0 {
-        log::warn!("query: no chain at any of the places. Are the names those of the reference?");
+    if found == 0 && !named.told {
+        log::warn!("query: no chain at any of the places");
     }
     super::log_summary(
         "query",

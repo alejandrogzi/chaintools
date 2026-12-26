@@ -3,7 +3,8 @@
 
 //! What the commands for tables share, and `convert` to a table and back.
 
-use std::io::{BufRead, Read, Write};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -11,6 +12,7 @@ use std::sync::{Mutex, PoisonError};
 use chaintools::io::storage::open_text;
 use chaintools::io::writer::LineWriter;
 use chaintools::seq::align::SegmentSet;
+use chaintools::seq::genome::Genome;
 use chaintools::table::{
     Chains, Layer, NetInfo, NetInfos, Part, Place, SegmentSets, Store, Table, Writer, layer_file,
     read_net_info,
@@ -19,7 +21,7 @@ use chaintools::{ChainError, OwnedChain, StreamItem, StreamingReader, cut_chain}
 use clap::Args;
 
 use super::CliError;
-use super::align::{LayerName, Output};
+use super::align::{AlignArgs, LayerName, Output};
 use super::batch::{for_chains, write_items};
 use super::convert::{ConvertArgs, ConvertTarget, for_each_chain};
 use super::output::{Encoding, threads};
@@ -68,6 +70,19 @@ pub struct PlaceArgs {
         help = "BED file with places of the reference, plain or compressed."
     )]
     pub bed: Option<PathBuf>,
+
+    #[arg(
+        long = "reference-sizes",
+        value_name = "PATH",
+        help = "The sequences of the reference: its .2bit or FASTA file, or text with a name and a size in each line, like hg38.chrom.sizes. A place on a sequence that is not in it is an error."
+    )]
+    pub reference_sizes: Option<PathBuf>,
+
+    #[arg(
+        long = "strict-regions",
+        help = "Fail if a place is on a sequence of the reference on which none of the species has a chain. By default nothing is there, which is no error."
+    )]
+    pub strict_regions: bool,
 }
 
 /// Places with their names; `.` for those without.
@@ -75,6 +90,67 @@ pub struct PlaceArgs {
 pub struct Named {
     pub places: Vec<Place>,
     pub names: Vec<Vec<u8>>,
+    /// The sizes of their sequences, as far as they are known.
+    sizes: BTreeMap<Vec<u8>, u32>,
+    /// Whether it was told that some are on no known sequence.
+    pub told: bool,
+}
+
+/// All sequences of the reference: the file with them, and what gives the size of one.
+type Reference<'a> = (&'a Path, &'a dyn Fn(&[u8]) -> Option<u32>);
+
+/// The file of `--reference-sizes`.
+enum Sizes {
+    Genome(Genome),
+    List(HashMap<Vec<u8>, u32>),
+}
+
+impl Sizes {
+    fn open(path: &Path) -> Result<Self, CliError> {
+        let wrong = |reason: String| CliError::Message(format!("{}{reason}", path.display()));
+        let mut text = BufReader::new(open_text(path, threads())?.1);
+        // A 2bit file begins with this number, in the order of bytes of its computer.
+        let first = text.fill_buf()?;
+        let is_two_bit = [0x1A41_2743_u32.to_le_bytes(), 0x1A41_2743_u32.to_be_bytes()];
+        if first.starts_with(b">") || is_two_bit.iter().any(|begin| first.starts_with(begin)) {
+            return Ok(Sizes::Genome(Genome::open(path)?));
+        }
+        let mut sizes = HashMap::new();
+        for (n, line) in text.split(b'\n').enumerate() {
+            let line = line?;
+            if line.starts_with(b"#") || line.trim_ascii().is_empty() {
+                continue;
+            }
+            let mut fields = line.split(u8::is_ascii_whitespace);
+            let name = fields.next().filter(|name| !name.is_empty());
+            let size = fields.find(|field| !field.is_empty());
+            let size = size.and_then(|size| str::from_utf8(size).ok()?.parse::<u64>().ok());
+            let (Some(name), Some(size)) = (name, size) else {
+                let reason = "it has to begin with the name of a sequence and its size";
+                return Err(wrong(format!(", line {}: {reason}", n + 1)));
+            };
+            // No chain can be on what is behind the largest position.
+            let size = u32::try_from(size).unwrap_or(u32::MAX);
+            if sizes
+                .insert(name.to_vec(), size)
+                .is_some_and(|old| old != size)
+            {
+                let name = String::from_utf8_lossy(name);
+                return Err(wrong(format!(", line {}: another size for {name}", n + 1)));
+            }
+        }
+        if sizes.is_empty() {
+            return Err(wrong(" has no sequences".to_owned()));
+        }
+        Ok(Sizes::List(sizes))
+    }
+
+    fn size(&self, name: &[u8]) -> Option<u32> {
+        match self {
+            Sizes::Genome(genome) => genome.size(name),
+            Sizes::List(sizes) => sizes.get(name).copied(),
+        }
+    }
 }
 
 impl From<LayerName> for Layer {
@@ -117,16 +193,24 @@ pub fn open_store(
 
 impl PlaceArgs {
     pub fn open(&self) -> Result<Store, CliError> {
-        super::ensure_inputs_exist(&[("store", &self.store)], &[("BED", self.bed.as_deref())])?;
+        let others = [
+            ("BED", self.bed.as_deref()),
+            ("reference sizes", self.reference_sizes.as_deref()),
+        ];
+        super::ensure_inputs_exist(&[("store", &self.store)], &others)?;
         open_store(&self.store, self.layer, self.species.as_deref())
     }
 
-    /// Fails if the output is a table of the store or the BED file.
+    /// Fails if the output is a table of the store or another input.
     pub fn check_output(&self, store: &Store, output: Option<&Path>) -> Result<(), CliError> {
         let Some(output) = output else { return Ok(()) };
         let tables = store.species.iter();
         let tables = tables.map(|(_, table)| ("table", Some(table.path())));
-        let inputs: Vec<_> = tables.chain([("BED", self.bed.as_deref())]).collect();
+        let others = [
+            ("BED", self.bed.as_deref()),
+            ("reference sizes", self.reference_sizes.as_deref()),
+        ];
+        let inputs: Vec<_> = tables.chain(others).collect();
         super::validate_distinct_paths("--output", output, &inputs)
     }
 
@@ -137,17 +221,29 @@ impl PlaceArgs {
 
     /// The places asked for; none if there is neither a region nor a BED file.
     pub fn places(&self, store: &Store) -> Result<Named, CliError> {
-        Named::read(&self.region, self.bed.as_deref(), || store.sequences())
+        let sizes = self.reference_sizes.as_deref();
+        let sizes = sizes.map(|path| Ok::<_, CliError>((path, Sizes::open(path)?)));
+        let sizes = sizes.transpose()?;
+        let size = |name: &[u8]| sizes.as_ref().and_then(|(_, sizes)| sizes.size(name));
+        let reference = sizes.as_ref().map(|(path, _)| (*path, &size as _));
+        let find = |names: &BTreeSet<&[u8]>| store.sizes_of(names.iter().copied());
+        let bed = self.bed.as_deref();
+        Named::read(&self.region, bed, reference, self.strict_regions, find)
     }
 }
 
 impl Named {
-    /// Places as regions or in a BED file. `find` gives the sequences of the
-    /// reference with their sizes, for regions that are only a name.
+    /// Places as regions or in a BED file.
+    ///
+    /// A name that is not one of the `reference` is an error. If that is not known, a
+    /// name that `find` does not know is told, and nothing is there; with `strict`
+    /// that is an error in any case.
     pub fn read(
         regions: &[String],
         bed: Option<&Path>,
-        find: impl Fn() -> Result<Vec<(Vec<u8>, u32)>, ChainError>,
+        reference: Option<Reference>,
+        strict: bool,
+        find: impl Fn(&BTreeSet<&[u8]>) -> Result<BTreeMap<Vec<u8>, u32>, ChainError>,
     ) -> Result<Self, CliError> {
         let mut named = Named::default();
         if let Some(path) = bed {
@@ -159,35 +255,138 @@ impl Named {
                     CliError::Message(reason)
                 })?;
             }
-            return Ok(named);
         }
-        let mut sequences = None;
+        // Those that are only a name reach to the end of the sequence.
+        let mut whole = BTreeSet::new();
         for region in regions {
-            let place = match span(region)? {
-                Some((name, start, end)) => Place { name, start, end },
-                None => {
-                    if sequences.is_none() {
-                        sequences = Some(find()?);
-                    }
-                    let name = region.as_bytes();
-                    let known = sequences.iter().flatten().find(|(known, _)| known == name);
-                    let Some((name, size)) = known.cloned() else {
-                        return Err(CliError::Message(format!(
-                            "no species has a chain on a sequence {region:?} of the reference"
-                        )));
-                    };
-                    Place {
-                        name,
-                        start: 0,
-                        end: size,
-                    }
-                }
-            };
-            named.places.push(place);
+            let (name, start, end) = span(region)?.unwrap_or_else(|| {
+                whole.insert(region.as_bytes());
+                (region.as_bytes().to_vec(), 0, u32::MAX)
+            });
+            named.places.push(Place { name, start, end });
             named.names.push(b".".to_vec());
         }
+
+        let names: BTreeSet<&[u8]> = named.places.iter().map(|place| &place.name[..]).collect();
+        let with_chains = find(&names)?;
+        let sizes = match reference {
+            Some((_, size)) => {
+                let known = names.iter().map(|name| (name.to_vec(), size(name)));
+                known
+                    .filter_map(|(name, size)| Some((name, size?)))
+                    .collect()
+            }
+            None => with_chains.clone(),
+        };
+        let shown = |name: &[u8]| format!("{:?}", String::from_utf8_lossy(name));
+        let unknown: Vec<&[u8]> = names
+            .iter()
+            .copied()
+            .filter(|name| !sizes.contains_key(*name))
+            .collect();
+        // A name can have a colon, but then it has to be known.
+        let is_wrong = |name: &&&[u8]| name.is_empty() || name.contains(&b':');
+        if let Some(name) = unknown
+            .iter()
+            .filter(is_wrong)
+            .find(|n| whole.contains(**n))
+        {
+            return Err(wrong_region(&String::from_utf8_lossy(name)));
+        }
+        if let (Some(name), Some((path, _))) = (unknown.first(), reference) {
+            return Err(CliError::Message(format!(
+                "the reference has no sequence {}: it is not in {}",
+                shown(name),
+                path.display()
+            )));
+        }
+        for name in &names {
+            match with_chains.get(*name) {
+                None if strict => return Err(no_chain_on(name)),
+                Some(there) if sizes[*name] != *there => {
+                    let path = reference.map_or(Path::new(""), |(path, _)| path);
+                    return Err(CliError::Message(format!(
+                        "the chains are of another reference than {}: {} has {there} bases for \
+                         them and {} there",
+                        path.display(),
+                        String::from_utf8_lossy(name),
+                        sizes[*name]
+                    )));
+                }
+                _ => {}
+            }
+        }
+        if let [first, others @ ..] = &unknown[..] {
+            log::warn!(
+                "no species has a chain on a sequence {}{}, so nothing is there. Is this a name \
+                 of the reference? With --reference-sizes a wrong one is an error",
+                shown(first),
+                and_more(others.len())
+            );
+        }
+        named.told = !unknown.is_empty();
+        named.sizes = sizes;
+        named.end();
         Ok(named)
     }
+
+    /// Lets the places without an end have that of their sequence, and leaves them out
+    /// if it is not known. Tells of places beyond the end.
+    fn end(&mut self) {
+        let mut beyond = Vec::new();
+        let all = std::mem::take(&mut self.places).into_iter();
+        for (mut place, name) in all.zip(std::mem::take(&mut self.names)) {
+            let size = self.sizes.get(&place.name).copied();
+            if place.end == u32::MAX {
+                let Some(size) = size else { continue };
+                place.end = size;
+            } else if let Some(size) = size.filter(|size| *size < place.end) {
+                beyond.push((self.places.len(), size));
+            }
+            self.places.push(place);
+            self.names.push(name);
+        }
+        if let [(first, size), others @ ..] = &beyond[..] {
+            let Place { name, start, end } = &self.places[*first];
+            log::warn!(
+                "{}:{}-{end} goes beyond the end of the sequence, which has {size} bases{}",
+                String::from_utf8_lossy(name),
+                start + 1,
+                and_more(others.len())
+            );
+        }
+    }
+
+    /// The parts of the places that are on their sequences, in the same order.
+    pub fn within(self) -> Vec<Place> {
+        let mut places = self.places;
+        for place in &mut places {
+            let size = self.sizes.get(&place.name).copied();
+            place.end = place.end.min(size.unwrap_or(u32::MAX));
+        }
+        places.retain(|place| place.start < place.end);
+        places
+    }
+}
+
+fn and_more(others: usize) -> String {
+    match others {
+        0 => String::new(),
+        more => format!(" (and {more} more)"),
+    }
+}
+
+fn no_chain_on(name: &[u8]) -> CliError {
+    let name = String::from_utf8_lossy(name);
+    CliError::Message(format!(
+        "no chain is on a sequence {name:?} of the reference, which --strict-regions does not allow"
+    ))
+}
+
+fn wrong_region(region: &str) -> CliError {
+    CliError::Message(format!(
+        "region {region:?}: it has to be like chr1:1001-2000, counted from 1, or the name of a sequence"
+    ))
 }
 
 /// The parts of a region like `chr1:1,001-2,000`, or none if it is only a name.
@@ -204,12 +403,10 @@ fn span(region: &str) -> Result<Option<(Vec<u8>, u32, u32)>, CliError> {
     };
     let number = |text: &str| text.replace(',', "").parse::<u32>().ok();
     match (number(first), number(last)) {
-        (Some(first), Some(last)) if 0 < first && first <= last => {
+        (Some(first), Some(last)) if !name.is_empty() && 0 < first && first <= last => {
             Ok(Some((name.as_bytes().to_vec(), first - 1, last)))
         }
-        _ => Err(CliError::Message(format!(
-            "region {region:?}: it has to be like chr1:1001-2000, counted from 1"
-        ))),
+        _ => Err(wrong_region(region)),
     }
 }
 
@@ -446,60 +643,94 @@ pub(super) fn one_table(args: &ConvertArgs, input: &Path) -> Result<Table, CliEr
     Ok(table)
 }
 
-/// `convert --to maf` and `--to paf` from a table, or at some places.
+/// What `convert --to maf` and `--to paf` write that is not a whole chain file.
+pub enum Source {
+    /// The alignments of a table; with places those of them, in their order.
+    Table(Table, Option<Vec<Place>>),
+    /// What a chain file has at some places, and the number of chains there.
+    Cut(SegmentSet, u64),
+}
+
+/// Opens a table, or reads a chain file as far as it is at the places asked for.
 ///
-/// A whole table gives the same as the chain file that it was made of. With places
-/// the alignments are in the order of these.
-pub fn convert_places<R: BufRead>(
+/// Nothing is written before, so that a wrong region leaves no output behind.
+pub fn open_source<R: BufRead>(
     args: &ConvertArgs,
-    output: &mut Output,
+    genome: &Genome,
     stdin: &mut R,
+) -> Result<Source, CliError> {
+    let align = &args.align;
+    let table = match &args.chain {
+        Some(input) if args.is_from_table() => Some(one_table(args, input)?),
+        _ => None,
+    };
+    if !align.has_places() {
+        let table = table.expect("without places it is a table");
+        return Ok(Source::Table(table, None));
+    }
+    let size = |name: &[u8]| genome.size(name);
+    let path = args.reference.as_deref().unwrap_or(Path::new("the genome"));
+    // Which names a chain file has shows only when it is read.
+    let strict = align.strict_regions && table.is_some();
+    let find = |names: &BTreeSet<&[u8]>| match &table {
+        Some(table) => table.sizes_of(names.iter().copied()),
+        None => Ok(BTreeMap::new()),
+    };
+    let bed = align.bed.as_deref();
+    let named = Named::read(&align.region, bed, Some((path, &size)), strict, find)?;
+    let places = Place::joined(named.places);
+    match table {
+        Some(table) => Ok(Source::Table(table, Some(places))),
+        None => cut_file(args, &places, stdin),
+    }
+}
+
+/// Writes the alignments of a table, or those of a chain file at some places.
+///
+/// A whole table gives the same as the chain file that it was made of.
+pub fn convert_source(
+    source: Source,
+    align: &AlignArgs,
+    output: &mut Output,
     out: &mut dyn Write,
 ) -> Result<(), CliError> {
-    let align = &args.align;
-    let (max_gap, sorts) = (align.max_gap(), align.sorts());
-    let places = |find: &dyn Fn() -> Result<Vec<(Vec<u8>, u32)>, ChainError>| {
-        let named = Named::read(&align.region, align.bed.as_deref(), find)?;
-        Ok::<_, CliError>(Place::joined(named.places))
-    };
-    if !args.is_from_table() {
-        // The names in the file are not known yet, nor are their sizes.
-        let whole = |region: &String| match span(region) {
-            Ok(None) => format!("{region}:1-{}", u32::MAX),
-            _ => region.clone(),
-        };
-        let regions: Vec<String> = align.region.iter().map(whole).collect();
-        let named = Named::read(&regions, align.bed.as_deref(), || Ok(Vec::new()))?;
-        return cut_file(args, &Place::joined(named.places), output, stdin, out);
-    }
-    let table = one_table(args, args.chain.as_deref().expect("it is a table"))?;
-    if align.kent_compat {
-        // `netToAxt` passes them on, and so do the programs after it.
-        for line in table.net_comments() {
-            writeln!(out, "{line}")?;
+    let sorts = align.sorts();
+    match source {
+        Source::Cut(set, chains) => {
+            output.chains = chains;
+            output.write(&set, out)?;
         }
-    }
-    if !align.has_places() && !sorts {
-        let chains = table.chains()?;
-        return output.stream(out, |add| {
-            (0..chains.len()).try_for_each(|n| add(chains.get(n)?))
-        });
-    }
-    let places = if align.has_places() {
-        places(&|| table.sequences())?
-    } else {
-        let whole = table.sequences()?.into_iter();
-        let whole = whole.map(|(name, end)| Place {
-            name,
-            start: 0,
-            end,
-        });
-        whole.collect()
-    };
-    for set in SegmentSets::new(&table, places, max_gap, sorts) {
-        let set = set?;
-        output.chains += set.chains.len() as u64;
-        output.write(&set.segments, out)?;
+        Source::Table(table, places) => {
+            if align.kent_compat {
+                // `netToAxt` passes them on, and so do the programs after it.
+                for line in table.net_comments() {
+                    writeln!(out, "{line}")?;
+                }
+            }
+            if places.is_none() && !sorts {
+                let chains = table.chains()?;
+                return output.stream(out, |add| {
+                    (0..chains.len()).try_for_each(|n| add(chains.get(n)?))
+                });
+            }
+            let places = match places {
+                Some(places) => places,
+                None => {
+                    let whole = table.sequences()?.into_iter();
+                    let whole = whole.map(|(name, end)| Place {
+                        name,
+                        start: 0,
+                        end,
+                    });
+                    whole.collect()
+                }
+            };
+            for set in SegmentSets::new(&table, places, align.max_gap(), sorts) {
+                let set = set?;
+                output.chains += set.chains.len() as u64;
+                output.write(&set.segments, out)?;
+            }
+        }
     }
     if output.records == 0 {
         log::warn!("convert: no alignment at any of the places");
@@ -512,13 +743,13 @@ pub fn convert_places<R: BufRead>(
 fn cut_file<R: BufRead>(
     args: &ConvertArgs,
     places: &[Place],
-    output: &mut Output,
     stdin: &mut R,
-    out: &mut dyn Write,
-) -> Result<(), CliError> {
+) -> Result<Source, CliError> {
     let mut parts: Vec<(usize, OwnedChain)> = Vec::new();
+    let mut missing: BTreeSet<&[u8]> = places.iter().map(|place| &place.name[..]).collect();
     for_each_chain(args, stdin, |chain, offset| {
         super::validate_block_spans(&chain, offset)?;
+        missing.remove(&chain.reference_name[..]);
         let first = places.partition_point(|place| {
             (place.name.as_slice(), place.end)
                 <= (chain.reference_name.as_slice(), chain.reference_start)
@@ -533,9 +764,12 @@ fn cut_file<R: BufRead>(
         }
         Ok(())
     })?;
+    if let Some(name) = missing.first().filter(|_| args.align.strict_regions) {
+        return Err(no_chain_on(name));
+    }
     // Within a place they stay in the order of the file.
     parts.sort_by_key(|(place, _)| *place);
-    output.chains = parts.len() as u64;
+    let chains = parts.len() as u64;
     let mut set = SegmentSet::default();
     for (_, part) in parts {
         set.add(part, args.align.max_gap())?;
@@ -543,11 +777,7 @@ fn cut_file<R: BufRead>(
     if args.align.sorts() {
         set.sort();
     }
-    output.write(&set, out)?;
-    if output.records == 0 {
-        log::warn!("convert: no alignment at any of the places");
-    }
-    Ok(())
+    Ok(Source::Cut(set, chains))
 }
 
 /// Writes some of the chains as text, on several threads.

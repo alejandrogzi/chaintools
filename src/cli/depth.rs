@@ -110,7 +110,10 @@ struct Made {
 pub fn run<W: Write>(args: DepthArgs, stdout: &mut W) -> Result<(), CliError> {
     let encoding = args.compression.encoding(args.output.as_deref())?;
     let store = args.places.open()?;
-    let mut places = args.places.places(&store)?.places;
+    let named = args.places.places(&store)?;
+    let told = named.told;
+    // The bases of the sequences alone: there are none behind their ends.
+    let mut places = named.within();
     if !args.places.is_somewhere() {
         let whole = store.sequences()?.into_iter();
         places = whole
@@ -208,8 +211,8 @@ pub fn run<W: Write>(args: DepthArgs, stdout: &mut W) -> Result<(), CliError> {
         }
         Ok(line.finish()?)
     })?;
-    if sum == 0 {
-        log::warn!("depth: no chain at any of the places. Are the names those of the reference?");
+    if sum == 0 && !told {
+        log::warn!("depth: no chain at any of the places");
     }
     super::log_summary(
         "depth",

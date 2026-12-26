@@ -47,8 +47,10 @@ chaintools query --store store --bed exons.bed --format matrix -o exons.tsv.gz
 | `-s, --store <PATH>` | Folder with the tables, or a single `.parquet` file |
 | `--species <A,B,...>` | Only these species, in this order. By default all in the store |
 | `--layer <LAYER>` | `chains` (default): all chains of a species. `net`: the [parts that a net uses](convert.md#the-net-layer) |
-| `-r, --region <REGION>` | `chr17`, or `chr17:7,673,535-7,673,608` as in genome browsers: counted from 1, both ends included. Can be given several times. A name can have colons, like `HLA-A*01:01:01:01`. A name alone is an error if no chain is on that sequence, because the tables know its size from the chains |
+| `-r, --region <REGION>` | `chr17`, or `chr17:7,673,535-7,673,608` as in genome browsers: counted from 1, both ends included. Can be given several times. A name can have colons, like `HLA-A*01:01:01:01` |
 | `-b, --bed <PATH>` | Places from a BED file, plain or compressed, of one base or more. The fourth column is their name |
+| `--reference-sizes <PATH>` | The sequences of the reference: its 2bit or FASTA file, `hg38.chrom.sizes`, or a `.fai` file. A wrong name is then an error, see [below](#sequences-without-chains) |
+| `--strict-regions` | Fail if no chain is on the sequence of a place |
 | `-f, --format <FORMAT>` | `table` (default), `matrix`, `blocks` or `chain` |
 | `--all` | All chains at a place, not only the best |
 | `-o, --output <PATH>` | Compressed if the name ends in `.gz`, `.bgz` or `.zst`, see [compressed files](../usage/usage.md#compressed-files) |
@@ -76,6 +78,25 @@ The best chain is the one with the highest score of those that align bases of th
 **`blocks`**: the aligned blocks, cut to the place, with their positions on both sides. A block that crosses a multiple of 131,072 on the reference is given in two parts.
 
 **`chain`**: the whole chains as a chain file, from one species.
+
+## Sequences without chains
+
+Many a species has no chain on `chrY`, `chrM` or a small scaffold. That is an answer and no error: the output has the state `none`, `.` or no line, and the exit code is 0. `depth`, `sql` and `convert --to maf|paf` follow the same rule.
+
+A table knows only the sequences that its chains are on, so it cannot tell `chrY` without chains from `chrZ`, which does not exist, or from `Y` in a reference that calls it `chrY`:
+
+| The name of a place | with `--reference-sizes` | without |
+|:---|:---|:---|
+| has chains in a chosen species | the answer | the answer |
+| is in the reference, without chains | nothing there, exit code 0 | nothing there, exit code 0, and a warning that no species has a chain on it |
+| is not in the reference | an error | the same as above |
+
+- With `--strict-regions` the last two rows are errors, in both columns.
+- `convert` knows the sequences from its `--reference`, so it needs no `--reference-sizes`.
+- `--region chrY` stands for the whole sequence. If its size is not known there is no such place, and `query` has no line for it.
+- Sizes of the reference that are not those of the chains are an error.
+- A place that goes beyond the end of its sequence is answered as it is, with a warning. `depth` ends at the end of the sequence.
+- `chr1:abc-def`, `chr1:20-10` and the like are always an error.
 
 ## Speed
 

@@ -12,7 +12,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
-use chaintools::table::{Column, Table};
+use chaintools::table::{Column, Store, Table};
 use common::Dir;
 
 const TILE: u32 = 1 << 17;
@@ -372,6 +372,23 @@ fn tables_give_the_text_back_and_answer_like_it() {
 
     rows_are_as_documented(&dir.0.join("alone.parquet"), &read(&texts[0].1));
 
+    // The sizes of some sequences are those that all together have, also if only one
+    // species has a chain there or a group of rows is on many of them.
+    let store = Store::open(&dir.0.join("store"), None).unwrap();
+    let known: BTreeMap<Vec<u8>, u32> = store.sequences().unwrap().into_iter().collect();
+    let names: Vec<Vec<u8>> = sequences()
+        .into_iter()
+        .map(|(name, _)| name.into_bytes())
+        .collect();
+    assert!(known.len() < names.len() && known.len() > 100);
+    let all = names.iter().map(Vec::as_slice).chain([&b"none"[..], b""]);
+    assert!(store.sizes_of(all).unwrap() == known);
+    for name in &names {
+        let found = store.sizes_of([name.as_slice()]).unwrap();
+        assert!(found.get(name) == known.get(name) && found.len() < 2);
+    }
+    drop(store);
+
     // Places at the borders of tiles, of every length, and some that are whole
     // sequences or not on the reference.
     let mut dice = Dice(9);
@@ -603,7 +620,10 @@ fn wrong_input_is_an_error_and_leaves_no_table() {
     dir.done("convert --to table --species b -c in.chain -o store", None);
     for (args, wanted) in [
         ("depth -s store", "different references"),
-        ("query -s store --species a -r chr2", "chr2"),
+        (
+            "query -s store --species a --strict-regions -r chr2",
+            "chr2",
+        ),
         ("query -s store --species a -r chr1:0-5", "counted from 1"),
         ("query -s store --species a -r chr1:01:5", "\"chr1:01:5\""),
         (

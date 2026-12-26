@@ -54,6 +54,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   from what `netools subset` writes, and `--layer net` asks it in `query`, `depth`,
   `sql` and `convert`.
 - **`--region` and `--bed` for `sql`**, and the table `places`.
+- **A sequence without chains is no error** for `--region` and `--bed`: nothing is
+  there, in all commands alike. `--reference-sizes` tells `query`, `depth` and
+  `sql` the sequences of the reference, so that a wrong name is an error;
+  `convert` has them from its genome. With `--strict-regions` a sequence without
+  chains is an error too. For library users `Store::sizes_of` and
+  `Table::sizes_of`.
 - **BGZF and zstd output, chosen by the name** — every command that writes text
   compresses an output called `.gz` or `.bgz` as BGZF and one called `.zst` as
   zstd. `--compress none|gzip|zstd` overrides the name and compresses standard

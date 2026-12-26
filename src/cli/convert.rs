@@ -46,7 +46,7 @@ pub struct ConvertArgs {
         required_if_eq_any([("to", "vcf"), ("to", "maf"), ("to", "paf"), ("to", "bam")]),
         help = "Path to the reference sequence file (.2bit, .fa, .fasta, .fna, and gzip variants). For vcf, maf, paf and bam."
     )]
-    reference: Option<PathBuf>,
+    pub(super) reference: Option<PathBuf>,
 
     #[arg(
         short = 'q',

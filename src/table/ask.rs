@@ -423,6 +423,81 @@ impl Table {
     pub fn sequences(&self) -> Result<Vec<(Vec<u8>, u32)>, ChainError> {
         sequences([self])
     }
+
+    /// The sizes of those of these sequences of the reference on which it has a chain.
+    ///
+    /// This reads no more than it has to: nothing for large sequences.
+    pub fn sizes_of<'n>(
+        &self,
+        names: impl IntoIterator<Item = &'n [u8]>,
+    ) -> Result<BTreeMap<Vec<u8>, u32>, ChainError> {
+        sizes_of(&[self], names)
+    }
+}
+
+/// The sizes of those of these sequences that are in any of the tables.
+fn sizes_of<'n>(
+    tables: &[&Table],
+    names: impl IntoIterator<Item = &'n [u8]>,
+) -> Result<BTreeMap<Vec<u8>, u32>, ChainError> {
+    let mut sizes: BTreeMap<&[u8], Option<u32>> =
+        names.into_iter().map(|name| (name, None)).collect();
+    let mut missing = sizes.len();
+    let mut found = |sizes: &mut BTreeMap<_, _>, name: &[u8], size: i64| {
+        if let Some(unknown @ None) = sizes.get_mut(name) {
+            *unknown = Some(size as u32);
+            missing -= 1;
+        }
+        missing
+    };
+    // Most groups of rows are on one sequence and tell it without being read.
+    for (name, size) in tables.iter().flat_map(|table| table.some_sizes()) {
+        if found(&mut sizes, name, size) == 0 {
+            break;
+        }
+    }
+    // The first table mostly has what is still missing, so the others can wait.
+    let (first, others) = tables.split_at(tables.len().min(1));
+    for tables in [first, others] {
+        let wanted = |group: &Group| {
+            let among = |(low, high)| {
+                let names = (Bound::Included(low), Bound::Included(high));
+                let mut names = sizes.range::<[u8], _>(names);
+                names.any(|(_, size)| size.is_none())
+            };
+            let names = group.names().filter(|(low, high)| low <= high);
+            group.only_sequence().is_none() && names.is_none_or(among)
+        };
+        let groups = tables.iter().flat_map(|table| table.groups());
+        let groups: Vec<Group> = groups.filter(wanted).collect();
+        let some: Vec<Vec<(Vec<u8>, i64)>> = groups
+            .par_iter()
+            .map(sequences_of)
+            .collect::<Result<_, _>>()?;
+        for (name, size) in some.iter().flatten() {
+            found(&mut sizes, name, *size);
+        }
+    }
+    let known = sizes.into_iter();
+    Ok(known
+        .filter_map(|(name, size)| Some((name.to_vec(), size?)))
+        .collect())
+}
+
+/// The sequences of the reference in a group of rows, with their sizes.
+fn sequences_of(group: &Group) -> Result<Vec<(Vec<u8>, i64)>, ChainError> {
+    if let Some((name, size)) = group.only_sequence() {
+        return Ok(vec![(name.to_vec(), size)]);
+    }
+    let names = group.text(Column::RName, &group.all())?;
+    let sizes = group.numbers(Column::RSize, &group.all())?;
+    let mut some: Vec<(Vec<u8>, i64)> = Vec::new();
+    for (name, size) in names.iter().zip(sizes) {
+        if some.last().is_none_or(|(last, _)| last != name.data()) {
+            some.push((name.data().to_vec(), size));
+        }
+    }
+    Ok(some)
 }
 
 /// The sequences of the reference in some tables.
@@ -432,20 +507,7 @@ fn sequences<'a>(
     let groups: Vec<Group> = tables.into_iter().flat_map(Table::groups).collect();
     let found: Vec<Vec<(Vec<u8>, i64)>> = groups
         .par_iter()
-        .map(|group| {
-            if let Some((name, size)) = group.only_sequence() {
-                return Ok(vec![(name.to_vec(), size)]);
-            }
-            let names = group.text(Column::RName, &group.all())?;
-            let sizes = group.numbers(Column::RSize, &group.all())?;
-            let mut some: Vec<(Vec<u8>, i64)> = Vec::new();
-            for (name, size) in names.iter().zip(sizes) {
-                if some.last().is_none_or(|(last, _)| last != name.data()) {
-                    some.push((name.data().to_vec(), size));
-                }
-            }
-            Ok(some)
-        })
+        .map(sequences_of)
         .collect::<Result<_, ChainError>>()?;
     let mut all: Vec<(Vec<u8>, i64)> = found.into_iter().flatten().collect();
     all.sort_unstable();
@@ -514,6 +576,16 @@ impl Store {
     /// sizes, in the order of the bytes of their names.
     pub fn sequences(&self) -> Result<Vec<(Vec<u8>, u32)>, ChainError> {
         sequences(self.species.iter().map(|(_, table)| table))
+    }
+
+    /// The sizes of those of these sequences of the reference on which any species
+    /// has a chain. See [`Table::sizes_of`].
+    pub fn sizes_of<'n>(
+        &self,
+        names: impl IntoIterator<Item = &'n [u8]>,
+    ) -> Result<BTreeMap<Vec<u8>, u32>, ChainError> {
+        let tables: Vec<&Table> = self.species.iter().map(|(_, table)| table).collect();
+        sizes_of(&tables, names)
     }
 }
 

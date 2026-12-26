@@ -50,6 +50,8 @@ chaintools sql --store store -o result.tsv.gz < question.sql
 | `--layer <LAYER>` | `chains` (default): all chains of a species. `net`: the [parts that a net uses](convert.md#the-net-layer) |
 | `-r, --region <REGION>` | Only what touches this sequence or region, as in [query](query.md). Can be given several times |
 | `-b, --bed <PATH>` | Only what touches a place of a BED file |
+| `--reference-sizes <PATH>` | The sequences of the reference: its 2bit or FASTA file, `hg38.chrom.sizes`, or a `.fai` file. A wrong name is then an error, see [query](query.md#sequences-without-chains) |
+| `--strict-regions` | Fail if no chain is on the sequence of a place |
 | `--memory <SIZE>` | Memory that DuckDB may use, like `8GB`. What does not fit goes to the folder for temporary files, which `TMPDIR` can name |
 | `--no-verify` | Do not compare the checksums of the tables first |
 | `-o, --output <PATH>` | Text with tabs, compressed if the name ends in `.gz`, `.bgz` or `.zst` |

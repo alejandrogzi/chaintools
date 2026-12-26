@@ -46,6 +46,8 @@ chaintools depth --store store --window 100 --region chr17 -o chr17.bedGraph
 | `--layer <LAYER>` | `chains` (default): all chains of a species. `net`: the [parts that a net uses](convert.md#the-net-layer) |
 | `-r, --region <REGION>` | Only this sequence or region, as in [query](query.md). Can be given several times |
 | `-b, --bed <PATH>` | Only the places of a BED file, in its order |
+| `--reference-sizes <PATH>` | The sequences of the reference: its 2bit or FASTA file, `hg38.chrom.sizes`, or a `.fai` file. A wrong name is then an error, see [query](query.md#sequences-without-chains) |
+| `--strict-regions` | Fail if no chain is on the sequence of a place |
 | `-w, --window <BASES>` | The mean of every window of so many bases, counted from the start of the sequence or place |
 | `-o, --output <PATH>` | Compressed if the name ends in `.gz`, `.bgz` or `.zst` |
 

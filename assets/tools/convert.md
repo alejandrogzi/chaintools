@@ -87,7 +87,8 @@ These options change it:
 | `--score-blocks` | Each block has the score of its own bases, not that of its chain: HOXD70, 400 to open a gap and 30 for each base in it. A pair with `N` counts 0 |
 | `--sort-reference` | Sort the blocks as `axtSort` does. The chains of a file are all in memory for this, those of a table are not |
 | `--kent-compat` | `--max-gap 100`, `--score-blocks` and `--sort-reference`, in the layout of `axtToMaf`. Another `--max-gap` counts |
-| `--region`, `--bed` | Only these places of the reference. Chains are cut at their ends. The name of a sequence alone is an error for a table without chains on it, and gives nothing for a chain file without them |
+| `--region`, `--bed` | Only these places of the reference. Chains are cut at their ends. On a sequence without chains there is nothing, and one that the reference does not have is an error, as in [query](query.md#sequences-without-chains) |
+| `--strict-regions` | Fail if no chain is on the sequence of a place |
 
 With `--kent-compat` the output is that of `netToAxt | axtSort | axtToMaf`, byte for byte, if the chains are those that `netools subset --split-on-insert` (or `netChainSubset -splitOnInsert`) cut to a net. This is the input of `multiz` and `roast`:
 
@@ -106,7 +107,7 @@ A line for each segment, as `lastz --format=paf:wfmash` writes them: 12 columns,
 - A segment ends at a gap on both sides, and with `--max-gap` at a longer one.
 - `=` stands for the same letter, so also for two `N`. The mapping quality is 255, not known.
 - `--left-align canonical` puts each gap that can stand at several places where `paffy left_align --canonical` puts it, which is the same place for both strands. `AS:i:` stays the score before that.
-- The prefixes, `--sort-reference`, `--region` and `--bed` work as for MAF.
+- The prefixes, `--sort-reference`, `--region`, `--bed` and `--strict-regions` work as for MAF.
 
 ## BAM
 
