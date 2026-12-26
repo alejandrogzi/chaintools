@@ -521,6 +521,75 @@ fn places_cut_chains_over_tiles_the_same_in_files_and_tables() {
     assert!(starts.len() > 100 && starts.is_sorted());
 }
 
+/// Places that end where a block or a chain begins, begin where one ends, or have
+/// just its first or last base; also at the borders of tiles.
+#[cfg(feature = "sql")]
+#[test]
+fn sql_has_what_touches_a_place_and_nothing_else() {
+    let dir = Dir::new("net-sql-places");
+    let all = long_chains(&dir);
+    dir.done("convert --to table -c in.chain -o in.parquet", None);
+    // Kind, chain, start and end; a block over the border of a tile is two.
+    let mut rows: Vec<(&[u8], char, usize, u32, u32)> = Vec::new();
+    for (n, chain) in all.iter().enumerate() {
+        let name = chain.reference_name.as_slice();
+        rows.push((name, 'c', n, chain.reference_start, chain.reference_end));
+        let mut start = chain.reference_start;
+        for block in &chain.blocks {
+            let end = start + block.size;
+            while start < end {
+                let to = end.min((start / 131_072 + 1) * 131_072);
+                rows.push((name, 'b', n, start, to));
+                start = to;
+            }
+            start += block.gap_reference;
+        }
+    }
+    let question = "SELECT 'b', chain, r_start, r_end FROM blocks UNION ALL \
+                    SELECT 'c', chain, r_start, r_end FROM chains ORDER BY ALL";
+    fs::write(dir.0.join("question.sql"), question).unwrap();
+    let ask = |places: &[(&[u8], u32, u32)]| {
+        let bed = places.iter().map(|(name, start, end)| {
+            let name = std::str::from_utf8(name).unwrap();
+            format!("{name}\t{start}\t{end}\n")
+        });
+        fs::write(dir.0.join("places.bed"), bed.collect::<String>()).unwrap();
+        let found = dir.done("sql -s in.parquet --bed places.bed", Some("question.sql"));
+        let touches = |row: &&(&[u8], char, usize, u32, u32)| {
+            let mut places = places.iter();
+            places.any(|(name, start, end)| *name == row.0 && row.3 < *end && row.4 > *start)
+        };
+        let mut wanted: Vec<_> = rows.iter().filter(touches).collect();
+        wanted.sort_by_key(|(_, kind, n, start, end)| (kind, n, start, end));
+        let lines = wanted
+            .iter()
+            .map(|(_, kind, n, start, end)| format!("{kind}\t{n}\t{start}\t{end}\n"));
+        let found = String::from_utf8(found).unwrap();
+        let (_, found) = found.split_once('\n').unwrap();
+        assert_eq!(found, lines.collect::<String>(), "{places:?}");
+        wanted.len()
+    };
+    let mut places = vec![
+        (b"chr1".as_slice(), 131_071, 131_073),
+        (b"chr2", 131_071, 131_072),
+    ];
+    let some = rows.iter().filter(|row| row.3 > 0).step_by(rows.len() / 5);
+    for &(name, _, _, start, end) in some {
+        let edges = [
+            (start - 1, start),
+            (start, start + 1),
+            (end - 1, end),
+            (end, end + 1),
+        ];
+        places.extend(edges.map(|(start, end)| (name, start, end)));
+    }
+    assert!(places.len() > 20);
+    let found: usize = places.iter().map(|&place| ask(&[place])).sum();
+    assert!(found > places.len());
+    // What touches several places is there once.
+    ask(&places);
+}
+
 #[test]
 fn paf_lines_tell_what_the_maf_blocks_show() {
     let dir = data("net-paf");
