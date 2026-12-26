@@ -62,6 +62,7 @@ fn a_used_buffer_gives_what_a_new_one_gives_without_new_memory() {
         )
         .unwrap();
     }
+    text += "chain 1 z 50 + 0 9 q0 900 + 0 9 400\n9\n\n";
     let mut dice = 7_u64;
     let mut bases = |size: usize| -> Vec<u8> {
         let mut next = || {
@@ -70,7 +71,10 @@ fn a_used_buffer_gives_what_a_new_one_gives_without_new_memory() {
         };
         (0..size).map(|_| next()).collect()
     };
-    let reference = [(b"reference".to_vec(), bases(90_000))];
+    let reference = [
+        (b"reference".to_vec(), bases(90_000)),
+        (b"z".to_vec(), bases(50)),
+    ];
     let query = [("a_long_name", 9000), ("q0", 900), ("q1", 900), ("q2", 900)];
     let query = query.map(|(name, size)| (name.as_bytes().to_vec(), bases(size)));
     let reference = Genome::from_sequences(reference.into_iter().collect());
@@ -91,16 +95,20 @@ fn a_used_buffer_gives_what_a_new_one_gives_without_new_memory() {
     writer.finish(&path).unwrap();
     let table = TableReader::open(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
-    let place = |end| Place {
-        name: b"reference".to_vec(),
-        start: 0,
-        end,
+    // The first place is so long that it is taken alone.
+    let places = || {
+        [(&b"reference"[..], u32::MAX), (b"z", 50)].map(|(name, end)| Place {
+            name: name.to_vec(),
+            start: 0,
+            end,
+        })
     };
 
     let max_gap = Some(KENT_MAX_GAP);
-    let segments = || table.segments(vec![place(90_000)], genomes, max_gap);
+    let segments = || table.segments(places().into(), genomes, max_gap);
     let (usual, wanted) = calls(|| segments().collect::<Result<Vec<_>, _>>().unwrap());
-    assert_eq!(wanted.len(), 1 + 300 * 3);
+    let on_first = 1 + 300 * 3;
+    assert_eq!(wanted.len(), on_first + 1);
     assert!(usual > 4 * wanted.len(), "{usual} calls are counted");
     let mut buffer = SegmentBuf::default();
     for scoring in [true, false] {
@@ -108,7 +116,8 @@ fn a_used_buffer_gives_what_a_new_one_gives_without_new_memory() {
         for (n, wanted) in wanted.iter().enumerate() {
             let (calls, read) = calls(|| segments.next_into(&mut buffer));
             read.unwrap().unwrap();
-            assert!(calls == 0 || n == 0, "segment {n} asks {calls} times");
+            let first = n == 0 || n == on_first;
+            assert!(calls == 0 || first, "segment {n} asks {calls} times");
             let score = if scoring { wanted.score } else { 0 };
             let wanted = AlignedSegment {
                 score,
@@ -127,7 +136,7 @@ fn a_used_buffer_gives_what_a_new_one_gives_without_new_memory() {
         query: &some,
         ..genomes
     };
-    let mut segments = table.segments(vec![place(90_000)], genomes, max_gap);
+    let mut segments = table.segments(places().into(), genomes, max_gap);
     assert!(segments.next_into(&mut buffer).unwrap().is_ok());
     assert!(segments.next_into(&mut buffer).unwrap().is_err());
     assert!(segments.next_into(&mut buffer).is_none());
