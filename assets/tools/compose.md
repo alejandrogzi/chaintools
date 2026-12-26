@@ -77,7 +77,7 @@ The first file is read in parts, the second is kept in memory: 12 bytes for each
 ## Errors
 
 - A chain has its reference on `-`, its blocks do not fill its span, or it goes beyond the end of its sequence.
-- A sequence of B or C has different sizes in the chains: they are of different assemblies.
+- A sequence of A, B or C has different sizes in the chains: they are of different assemblies.
 
 If no sequence of B is in both files, the output is empty and a warning says so.
 

@@ -153,11 +153,11 @@ A table is a little smaller than the chain file with gzip: 1.83 GB for 38 sets o
 
 ### The net layer
 
-A net uses each base of the reference at most once, and most chains not at all. The parts of chains that it uses can be a second table of a species, `store/sp=mm39/net_chains.parquet`. [netools](https://github.com/alejandrogzi/netools) cuts them out and tells what the net says of each:
+A net uses each base of the reference at most once, and most chains not at all. The parts of chains that it uses can be a second table of a species, `store/sp=mm39/net_chains.parquet`. [netools](https://github.com/alejandrogzi/netools) cuts them out and tells what the net says of each (`--rbest-chains` from 0.0.5 on):
 
 ```bash
 netools subset hg38.mm39.net hg38.mm39.all.chain.gz --split-on-insert \
-  --rbest-net hg38.mm39.rbest.net --net-info net.tsv -o net.chain
+  --rbest-chains hg38.mm39.rbest.chain --net-info net.tsv -o net.chain
 chaintools convert --to table --layer net --species mm39 -c net.chain --net-info net.tsv -o store
 ```
 
@@ -167,12 +167,12 @@ The table has the columns above, with a "chain" for each part, and four more:
 |:---|:---|
 | `net_level` | 1 at the top of the net, 2 in a gap of that, and so on |
 | `syn_class` | Type of the fill: 1 `top`, 2 `syn`, 3 `inv`, 4 `nonSyn`; 0 if the net has none |
-| `is_rbest` | Whether all blocks of the part lie in the ranges of fills of the same chain in the reciprocal best net; NULL if that is not known |
+| `is_rbest` | Whether the reciprocal best chains align all pairs of bases of the part; NULL if that is not known |
 | `fill_score` | Score of the whole fill, while `score` is that of the part |
 
 `id` is that of the chain, so parts of one chain share it. Two parts with the same base of the reference are an error, and so is a file whose lines are not those of the chains.
 
-`is_rbest` is not the content of the reciprocal best chains: the range of a fill includes its gaps, and a part has the flag as a whole. For hg38 and mm39 0.42 % of the flagged bases are not in the reciprocal best chains, and 0.33 % of the bases of these are not flagged. For the reciprocal best alignments themselves, make a net layer from their own net and chains, in another store:
+A part has the flag `is_rbest` as a whole: for hg38 and mm39 all flagged bases are in the reciprocal best chains, and 0.5 % of the bases of these are in parts without the flag. With `--split-on-rbest` netools also cuts where that changes, so that the flag says it of every base. But the gaps at such cuts are then in no part, and `query`, MAF and projection show nothing there instead of a gap. For the reciprocal best alignments themselves, make a net layer from their own net and chains, in another store:
 
 ```bash
 netools subset hg38.mm39.rbest.net hg38.mm39.rbest.chain --split-on-insert \

@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Alejandro Gonzales-Irribarren <alejandrxgzi@gmail.com>
 // Distributed under the terms of the Apache License, Version 2.0.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::slice::from_ref;
@@ -170,6 +170,25 @@ struct Composed {
     text: Vec<u8>,
     /// Where the text of each header ends, behind this id.
     headers: Vec<usize>,
+    /// The sequences of A, with their sizes.
+    sizes: HashMap<Vec<u8>, u32>,
+}
+
+/// Adds a sequence of A. It has to have the size that it had before.
+fn add_size(sizes: &mut HashMap<Vec<u8>, u32>, name: &[u8], size: u32) -> Result<(), CliError> {
+    match sizes.get(name) {
+        None => {
+            sizes.insert(name.to_vec(), size);
+        }
+        Some(&before) if before != size => {
+            let name = String::from_utf8_lossy(name);
+            return Err(CliError::Message(format!(
+                "{name} has {size} bases in one chain and {before} in another"
+            )));
+        }
+        Some(_) => {}
+    }
+    Ok(())
 }
 
 /// Puts the chains of `first` together with those of `composer`. Many are worked on at
@@ -183,6 +202,7 @@ fn process<R: BufRead, W: Write>(
 ) -> Result<(), CliError> {
     let shared = AtomicBool::new(false);
     let (mut read, mut written) = (0, 0);
+    let mut sizes = HashMap::new();
     for_chains(
         from_ref(first),
         stdin,
@@ -191,6 +211,9 @@ fn process<R: BufRead, W: Write>(
         |reader, _, composed| compose(reader, composer, scorer, &shared, composed),
         |composed: Composed| {
             read += composed.read;
+            for (name, size) in &composed.sizes {
+                add_size(&mut sizes, name, *size)?;
+            }
             let mut done = 0;
             for end in composed.headers {
                 written += 1;
@@ -220,6 +243,8 @@ fn compose(
     let mut line = LineWriter::new(&mut composed.text);
     while let Some(first) = reader.next_chain()? {
         composed.read += 1;
+        let (name, size) = (&first.reference_name, first.reference_size);
+        add_size(&mut composed.sizes, name, size)?;
         composer.compose(&first, &mut chains)?;
         if composer.has(&first.query_name) {
             shared.store(true, Ordering::Relaxed);

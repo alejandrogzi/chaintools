@@ -144,12 +144,12 @@ With `--layer net` the views show the [parts of chains that a net uses](convert.
 |:---|:---|
 | `net_level` | 1 at the top of the net, 2 in a gap of that, and so on |
 | `syn_class`, `net_type` | Type of the fill in the net, as a number and as a word: `top`, `syn`, `inv`, `nonSyn` |
-| `is_rbest` | Whether all blocks of the part lie in the ranges of fills of the same chain in the reciprocal best net; NULL if that is not known. This is [almost, not exactly](convert.md#the-net-layer), what the reciprocal best chains hold |
+| `is_rbest` | Whether the reciprocal best chains align all pairs of bases of the part; NULL if that is not known. A part has it [as a whole](convert.md#the-net-layer) |
 | `fill_score` | Score of the whole fill |
 
 DuckDB does not know the checksums of a table, so `sql` reads all tables that it asks once and compares them first. A damaged table is an error. For many questions to large tables on a slow disk, `--no-verify` leaves this out.
 
-The answer is that of the tables as they were when `sql` opened them, also if `chaintools convert` or another program puts a new table in the place of one meanwhile. On Linux DuckDB reads the very files that were compared. Elsewhere it can only open them by their names: then `sql` looks after the question whether the files are still the same, asks again if not, and gives up with an error after five times. A table that is written over in place while it is asked is an error. Look at the exit code: compressed output is then cut off, but plain text can look whole.
+The answer is that of the tables as they were when `sql` opened them, also if `chaintools convert` or another program puts a new table in the place of one meanwhile. On Linux DuckDB reads the very files that were compared. Elsewhere it can only open them by their names: then `sql` looks after the question whether the files are still the same, asks again if not, and gives up with an error after five times. A table that is written over in place while it is asked is an error. The output file is then empty, or cut off if it is compressed; on standard output only the exit code tells.
 
 ## First steps
 

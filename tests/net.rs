@@ -1128,6 +1128,11 @@ fn a_sequence_without_chains_is_no_error_and_a_wrong_name_is() {
     assert!(whole.contains("\t2700\t3000\t"), "{whole}");
     let (longer, said) = depth("-r chrUn_x:1-9000");
     assert!(longer == whole && said.contains("beyond the end of the sequence, which has 3000"));
+    // Also with the highest number that there is, which does not stand for the end.
+    let last = dir.run("query -s store -r chrUn_x:4294967295-4294967295", None);
+    let (text, said) = (String::from_utf8(last.stdout).unwrap(), last.stderr);
+    assert!(text.contains("chrUn_x\t4294967294\t4294967295\t"), "{text}");
+    assert!(String::from_utf8(said).unwrap().contains("beyond the end"));
 
     // The list of the sequences has to be one, and of this reference.
     for (text, wanted) in [

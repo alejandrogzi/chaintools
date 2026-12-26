@@ -387,6 +387,12 @@ fn the_command_writes_the_same_for_any_number_of_threads() {
         assert!(scored == dir.done(score, None));
         assert!(scored != expected.as_bytes());
     }
+    // The first and the last piece have to agree on the size of a sequence of A.
+    let mut wrong = first[0].clone();
+    wrong.reference_size += 1;
+    fs::write(dir.0.join("wrong.chain"), text(&first) + &text(&[wrong])).unwrap();
+    let error = dir.error("compose wrong.chain bc.chain -o wrong.ac.chain", None);
+    assert!(error.contains("bases in one chain and"), "{error}");
     println!("{n} triples, {} bytes", expected.len());
 }
 
@@ -406,6 +412,10 @@ fn what_does_not_fit_is_an_error() {
         (
             "sizes-c",
             "chain 5 b 50 + 0 4 c 9 + 5 9 1\n4\n\nchain 5 b 50 + 0 4 c 8 + 0 4 1\n4\n\n",
+        ),
+        (
+            "sizes-a",
+            "chain 5 a 100 + 0 20 b 50 - 10 30 1\n20\n\nchain 5 a 101 + 0 9 q 9 + 0 9 1\n9\n\n",
         ),
         ("minus", "chain 5 b 50 - 20 45 c 90 + 5 30 1\n25\n\n"),
         (
@@ -433,6 +443,10 @@ fn what_does_not_fit_is_an_error() {
         (
             "compose ab sizes",
             "b has 51 bases in one chain and 50 in another",
+        ),
+        (
+            "compose sizes-a bc",
+            "a has 101 bases in one chain and 100 in another",
         ),
         ("compose ab minus", "its reference is on -"),
         ("compose ab short", "its blocks do not fill its span"),
@@ -489,6 +503,8 @@ fn what_does_not_fit_is_an_error() {
     ] {
         assert!(composer.compose(&wrong, &mut Vec::new()).is_err());
     }
+    let two = [chain(good), chain(&good.replace("100", "101"))];
+    assert!(compose_chains(two, [chain(files[1].1)]).is_err());
     // More chains can come after a question.
     for chains in 1..4 {
         let mut composed = Vec::new();

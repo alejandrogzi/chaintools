@@ -6,6 +6,7 @@ use std::fs::{File, Metadata};
 use std::io::{self, BufRead, BufWriter, Seek, Write};
 use std::path::{Path, PathBuf};
 
+use chaintools::io::pack::Format;
 use chaintools::table::{Layer, Store, Table};
 use clap::Args;
 use duckdb::arrow::util::display::{ArrayFormatter, FormatOptions};
@@ -165,7 +166,12 @@ fn ask<R: BufRead, W: Write>(
                 })
             });
             between();
-            unchanged()?;
+            if let Err(error) = unchanged() {
+                if encoding.format == Format::Plain {
+                    clear(output)?;
+                }
+                return Err(error);
+            }
             rows?
         };
         super::log_summary("sql", &[("rows", rows)]);
@@ -175,6 +181,15 @@ fn ask<R: BufRead, W: Write>(
         "{}: a table was replaced each of the {TRIES} times that they were asked",
         args.places.store.display()
     )))
+}
+
+/// Empties an output file with a wrong answer. Unlike compressed output, which is cut
+/// off after an error, plain text would look whole.
+fn clear(output: Option<&Path>) -> io::Result<()> {
+    match output.filter(|path| path.is_file()) {
+        Some(path) => File::options().write(true).open(path)?.set_len(0),
+        None => Ok(()),
+    }
 }
 
 /// The path of the open file of a table, whichever file has its name by now.
@@ -559,14 +574,14 @@ mod tests {
             put(&path, 3);
             let store = path.to_string_lossy();
             let question = "SELECT count(*)::INT AS n, sum(r_end)::INT AS ends FROM chains";
-            let args = ["sql", "-s", &store, question];
-            let args = Command::try_parse_from(args).unwrap().args;
+            // From standard input, which can be read only once.
+            let args = Command::try_parse_from(["sql", "-s", &store]).unwrap().args;
             let (mut out, mut times) = (Vec::new(), 0);
             let between = || {
                 times += 1;
                 change(times);
             };
-            let done = super::ask(args, &mut io::empty(), &mut out, way, between);
+            let done = super::ask(args, &mut question.as_bytes(), &mut out, way, between);
             let out = String::from_utf8(out).unwrap();
             (done.map(|()| out).map_err(|error| error.to_string()), times)
         };
@@ -626,21 +641,23 @@ mod tests {
             }
 
             // And what is written by then does not look like a whole file.
-            let packed = dir.join("answer.tsv.gz");
-            let whole = |change: &dyn Fn(u32)| {
+            let whole = |name: &str, change: &dyn Fn(u32)| {
                 put(&path, 3);
-                let (store, output) = (path.to_string_lossy(), packed.to_string_lossy());
+                let output = dir.join(name);
+                let (store, output) = (path.to_string_lossy(), output.to_string_lossy());
                 let args = ["sql", "-s", &store, "-o", &output, "FROM chains"];
                 let args = Command::try_parse_from(args).unwrap().args;
                 let mut change = Some(change);
                 let between = || change.take().into_iter().for_each(|change| change(1));
                 let done = super::ask(args, &mut io::empty(), &mut io::sink(), descriptor, between);
-                let text = chaintools::io::storage::open_text(&packed, 1);
+                let text = chaintools::io::storage::open_text(dir.join(name), 1);
                 let read = text.and_then(|(_, mut text)| Ok(io::copy(&mut text, &mut io::sink())?));
-                (done.is_ok(), read.is_ok())
+                (done.is_ok(), read.is_ok_and(|bytes| bytes > 0))
             };
-            assert_eq!(whole(&|_| ()), (true, true));
-            assert_eq!(whole(&write), (false, false));
+            for name in ["answer.tsv.gz", "answer.tsv"] {
+                assert_eq!(whole(name, &|_| ()), (true, true), "{name}");
+                assert_eq!(whole(name, &write), (false, false), "{name}");
+            }
         }
 
         // Messages have the names of the tables, not the numbers of open files.

@@ -52,9 +52,12 @@ pub fn compose_chains(
     second: impl IntoIterator<Item = OwnedChain>,
 ) -> Result<Vec<OwnedChain>, ChainError> {
     let composer = Composer::new(second)?;
-    let mut all = Vec::new();
+    let (mut all, mut sizes) = (Vec::new(), HashMap::new());
     for chain in first {
         composer.compose(&chain, &mut all)?;
+        let size = chain.reference_size;
+        let before = *sizes.entry(chain.reference_name.clone()).or_insert(size);
+        same_size(&chain.reference_name, size, before)?;
     }
     for (chain, id) in all.iter_mut().zip(1..) {
         chain.id = id;

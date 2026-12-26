@@ -258,11 +258,11 @@ impl Named {
                 })?;
             }
         }
-        // Those that are only a name reach to the end of the sequence.
-        let mut whole = BTreeSet::new();
+        // Those that are only a name reach to the end of the sequence. Their numbers.
+        let mut whole = Vec::new();
         for region in regions {
             let (name, start, end) = span(region)?.unwrap_or_else(|| {
-                whole.insert(region.as_bytes());
+                whole.push(named.places.len());
                 (region.as_bytes().to_vec(), 0, u32::MAX)
             });
             named.places.push(Place { name, start, end });
@@ -288,11 +288,8 @@ impl Named {
             .collect();
         // A name can have a colon, but then it has to be known.
         let is_wrong = |name: &&&[u8]| name.is_empty() || name.contains(&b':');
-        if let Some(name) = unknown
-            .iter()
-            .filter(is_wrong)
-            .find(|n| whole.contains(**n))
-        {
+        let is_whole = |name: &&&[u8]| whole.iter().any(|&n| named.places[n].name == **name);
+        if let Some(name) = unknown.iter().filter(is_wrong).find(is_whole) {
             let known = match reference {
                 Some(_) => "",
                 None => {
@@ -334,18 +331,19 @@ impl Named {
         }
         named.told = !unknown.is_empty();
         named.sizes = sizes;
-        named.end();
+        named.end(&whole);
         Ok(named)
     }
 
-    /// Lets the places without an end have that of their sequence, and leaves them out
-    /// if it is not known. Tells of places beyond the end.
-    fn end(&mut self) {
+    /// Lets the places with the numbers `whole` end with their sequence, and leaves them
+    /// out if its size is not known. Tells of places beyond the end.
+    fn end(&mut self, whole: &[usize]) {
         let mut beyond = Vec::new();
         let all = std::mem::take(&mut self.places).into_iter();
-        for (mut place, name) in all.zip(std::mem::take(&mut self.names)) {
+        let all = all.zip(std::mem::take(&mut self.names));
+        for (n, (mut place, name)) in all.enumerate() {
             let size = self.sizes.get(&place.name).copied();
-            if place.end == u32::MAX {
+            if whole.binary_search(&n).is_ok() {
                 let Some(size) = size else { continue };
                 place.end = size;
             } else if let Some(size) = size.filter(|size| *size < place.end) {

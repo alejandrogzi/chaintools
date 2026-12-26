@@ -315,12 +315,12 @@ fn only_the_net_layer_can_be_projected() {
     // Nor chains with the reference on `-`, whose places are counted from the other end.
     fs::write(
         dir.0.join("minus.chain"),
-        "chain 9 rA 50 - 5 15 q 90 + 3 13 1\n10\n\n",
+        "chain 9 rA 50 + 0 4 q 90 + 20 24 1\n4\n\nchain 9 rA 50 - 5 15 q 90 + 3 13 2\n10\n\n",
     )
     .unwrap();
     fs::write(
         dir.0.join("minus.tsv"),
-        "#chain\tid\tnet_level\tsyn_class\tis_rbest\tfill_score\n0\t1\t1\ttop\t.\t9\n",
+        "#chain\tid\tnet_level\tsyn_class\tis_rbest\tfill_score\n0\t1\t1\ttop\t.\t9\n1\t2\t1\ttop\t.\t9\n",
     )
     .unwrap();
     let args = "convert --to table --layer net --net-info minus.tsv --species a -c minus.chain";

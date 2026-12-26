@@ -621,8 +621,13 @@ fn wrong_input_is_an_error_and_leaves_no_table() {
     dir.done("convert --to table --species a -c in.chain -o store", None);
     fs::write(dir.0.join("in.chain"), good.replace("300000", "300001")).unwrap();
     dir.done("convert --to table --species b -c in.chain -o store", None);
+    fs::write(dir.0.join("same.bed"), "chr1\t5\t6\nchr1\t5\t5\n").unwrap();
     for (args, wanted) in [
         ("depth -s store", "different references"),
+        (
+            "query -s store --species a --bed same.bed",
+            "same.bed, line 2: its end is not behind its start",
+        ),
         (
             "query -s store --species a --strict-regions -r chr2",
             "chr2",
@@ -662,6 +667,16 @@ fn wrong_input_is_an_error_and_leaves_no_table() {
     ] {
         let said = dir.error(args, None);
         assert!(said.contains(wanted), "{args}: {said}");
+    }
+    // A table that cannot be opened is not the same as none.
+    #[cfg(unix)]
+    {
+        let folder = dir.0.join("store/sp=loop");
+        fs::create_dir(&folder).unwrap();
+        std::os::unix::fs::symlink("chains.parquet", folder.join("chains.parquet")).unwrap();
+        let said = dir.error("query -s store --species a,loop -r chr1:1-5", None);
+        assert!(said.contains("sp=loop"), "{said}");
+        assert!(!said.contains("no species"), "{said}");
     }
     // A table that is cut off, and one with another byte in it.
     let table = fs::read(dir.0.join("store/sp=a/chains.parquet")).unwrap();
