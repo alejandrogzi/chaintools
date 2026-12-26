@@ -55,7 +55,7 @@ Matching chains are written to standard output in UCSC chain format.
 
 ## Filters
 
-Before 0.0.16 the options for the reference said `target`, like `--target-names`.
+Before 0.0.15 the options for the reference said `target`, like `--target-names`.
 These names still work.
 
 - `--query-names <NAMES>`

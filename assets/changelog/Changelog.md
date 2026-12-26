@@ -5,7 +5,7 @@ All notable changes to **chaintools** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.0.16] - 2026-12-26
+## [0.0.15] - 2026-12-26
 
 ### Added
 
@@ -26,25 +26,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   which takes several minutes to build.
 - `table` feature, with `chaintools::table` for library users: `Writer`, `Table`,
   `Store`, `Table::hits` and `Store::depth`.
-
-### Changed
-
-- **`--all-features` now also builds DuckDB**, for `sql`. The guides, the Docker
-  image and the tests name the features they need instead:
-  `cli,gzip,zstd,bam,table`.
-- `convert` needs `--reference` and `--query` only for VCF, MAF and BAM.
-- **The two sides of a chain are called reference and query everywhere**, never
-  target. In `filter` the options are now `--reference-names`,
-  `--min-reference-start` and so on, and `sort` has `--sort-by reference`. The old
-  names still work.
-- **`stats` and `compare` print `reference` instead of `target`** in the names of
-  rows, columns and sections, like `reference_span_bp` and `BY REFERENCE`.
-  Programs that read these names have to be adapted. The values are the same.
-
-## [0.0.15] - 2026-12-25
-
-### Added
-
 - **BGZF and zstd output, chosen by the name** — every command that writes text
   compresses an output called `.gz` or `.bgz` as BGZF and one called `.zst` as
   zstd. `--compress none|gzip|zstd` overrides the name and compresses standard
@@ -57,8 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   from standard input, and BGZF and zstd on several threads. A damaged or cut-off
   file is an error. That includes a BGZF file without the empty block that ends
   such files, which 0.0.14 read as far as it went.
-- `zstd` feature (included in `--all-features`), and for library users
-  `io::pack` (compressing writer and reader), `io::storage::open_text`,
+- `zstd` feature, and for library users `io::pack` (compressing writer and
+  reader), `io::storage::open_text`,
   `SharedBytes::from_path`, `io::writer::LineWriter`,
   `StreamingReader::read_blocks_into`, `StreamingReader::set_offset` and
   `ChainScorer::new_filtered`.
@@ -73,9 +54,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Chains are parsed, worked on and written on all threads** by `filter`,
   `sort`, `merge --sort-by`, `swap`, `bed`, `score` and `antirepeat`, in the
   order of the input. The uncompressed text of every command is byte-identical to
-  0.0.14, except for the two repairs of `filter` below. Streaming commands still hold a limited amount of text: at most two
-  pieces of the file for each thread, of about 1 MB or one chain, and fewer if the
-  chains are very long.
+  0.0.14, except for the two repairs of `filter` and the names in `stats` and
+  `compare`, both below. Streaming commands still hold a limited amount of text: at
+  most two pieces of the file for each thread, of about 1 MB or one chain, and fewer
+  if the chains are very long.
 - `score` loads only the 2bit sequences that its chains are on, as `antirepeat`
   does, and both genomes are loaded on several threads.
 - `liftover` finds an interval in a long chain without walking through all of its
@@ -86,8 +68,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   if nothing had happened.
 - After an error in the middle of a file, `score` and `antirepeat` have written
   all chains before it, not only whole batches of them.
-- **The `gzip` feature needs a C compiler now**, for libdeflate, and so does
-  `zstd`. Without these features everything is still built from Rust alone.
+- **The `gzip` feature needs a C compiler now**, for libdeflate, and so do `zstd`
+  and `table`, for zstd. Without these features everything is still built from Rust
+  alone.
+- **`--all-features` now also builds DuckDB**, for `sql`. The guides, the Docker
+  image and the tests name the features they need instead:
+  `cli,gzip,zstd,bam,table`.
+- `convert` needs `--reference` and `--query` only for VCF, MAF and BAM.
+- **The two sides of a chain are called reference and query everywhere**, never
+  target. In `filter` the options are now `--reference-names`,
+  `--min-reference-start` and so on, and `sort` has `--sort-by reference`. The old
+  names still work.
+- **`stats` and `compare` print `reference` instead of `target`** in the names of
+  rows, columns and sections, like `reference_span_bp` and `BY REFERENCE`.
+  Programs that read these names have to be adapted. The values are the same.
 - Package and documentation versions bumped to `0.0.15`.
 
 ### Fixed
@@ -95,7 +89,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `--threads` had no effect; it now sets the number of threads.
 - `filter` keeps comment lines (`#`, `##`) in their places, as `sort`, `swap` and
   `antirepeat` do; it dropped them.
-- `filter` writes the target strand of the input; it wrote `+` for every chain.
+- `filter` writes the reference strand of the input; it wrote `+` for every chain.
 - `coverage --intervals` with an annotation from a pipe, as in `<(cat x.bed)`,
   reported 0 bases or did not end, since the annotation is opened more than once.
 
