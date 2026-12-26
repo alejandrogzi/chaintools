@@ -130,6 +130,10 @@ impl Table {
             }
             None => return Err(table_error(path, "not written by chaintools")),
         }
+        if table.value(FOOTER_KEY).is_none() {
+            let reason = "its metadata has no checksum: write the table again from its chains";
+            return Err(table_error(path, reason));
+        }
         table.layer = match table.value(LAYER_KEY) {
             None => Layer::Chains,
             Some("net") => Layer::Net,
@@ -194,13 +198,6 @@ impl Table {
     /// Whether the footer is as it was written. The checksums of the columns say
     /// nothing of what it tells about places, by which groups of rows are skipped.
     fn footer_is_sound(&self) -> bool {
-        if self.value(FOOTER_KEY).is_none() {
-            // chaintools 0.0.15 wrote none, but only these keys. Another one is that of
-            // the checksum with a letter changed.
-            let known = [VERSION_KEY, COMMENTS_KEY, SUMS_KEY];
-            let keys = self.metadata.file_metadata().key_value_metadata();
-            return keys.is_some_and(|keys| keys.iter().all(|pair| known.contains(&&*pair.key)));
-        }
         let file = Whole(&self.file);
         let sound = || {
             if file.get_bytes(0, 4).ok()?[..] != b"PAR1"[..] {

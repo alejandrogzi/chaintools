@@ -20,6 +20,11 @@ use chaintools::table::{
 };
 use chaintools::{Block, ChainError, OwnedChain, Strand, StreamItem, StreamingReader, cut_chain};
 use common::Dir;
+use parquet::column::writer::ColumnCloseResult;
+use parquet::file::properties::WriterProperties;
+use parquet::file::reader::FileReader;
+use parquet::file::serialized_reader::SerializedFileReader;
+use parquet::file::writer::SerializedFileWriter;
 
 const GENOMES: &str = "-r r.2bit -q q.2bit";
 const PREFIXES: &str = "--reference-prefix ref. --query-prefix qry.";
@@ -791,6 +796,66 @@ fn a_changed_byte_is_an_error_or_changes_nothing() {
                 dir.error("sql --layer net -s bad.parquet", Some("question.sql"));
             }
         }
+    }
+}
+
+/// Writes a table again with the same bytes of its columns, only without one of the
+/// keys in its metadata.
+fn write_without(key: &str, from: &Path, to: &Path) {
+    let file = fs::File::open(from).unwrap();
+    let reader = SerializedFileReader::new(file.try_clone().unwrap()).unwrap();
+    let metadata = reader.metadata().file_metadata();
+    let mut keys = metadata.key_value_metadata().unwrap().clone();
+    let before = keys.len();
+    keys.retain(|pair| pair.key != key);
+    assert_eq!(keys.len() + 1, before);
+    let properties = WriterProperties::builder().set_key_value_metadata(Some(keys));
+    let schema = metadata.schema_descr().root_schema_ptr();
+    let out = fs::File::create(to).unwrap();
+    let mut out = SerializedFileWriter::new(out, schema, properties.build().into()).unwrap();
+    for group in reader.metadata().row_groups() {
+        let mut next = out.next_row_group().unwrap();
+        for column in group.columns() {
+            let column = ColumnCloseResult {
+                bytes_written: column.compressed_size() as u64,
+                rows_written: group.num_rows() as u64,
+                metadata: column.clone(),
+                bloom_filter: None,
+                column_index: None,
+                offset_index: None,
+            };
+            next.append_column(&file, column).unwrap();
+        }
+        next.close().unwrap();
+    }
+    out.close().unwrap();
+}
+
+#[test]
+fn a_table_without_the_checksum_of_its_metadata_is_refused() {
+    let dir = data("net-no-checksum");
+    for (layer, name) in [("chains", "chains"), ("net", "net_chains")] {
+        let path = dir.0.join(format!("store/sp=a/{name}.parquet"));
+        let bad = dir.0.join("bad.parquet");
+        write_without("chaintools.footer", &path, &bad);
+        // Only the metadata is different: the columns are the same bytes.
+        let (good, other) = (fs::read(&path).unwrap(), fs::read(&bad).unwrap());
+        let columns = |bytes: &[u8]| {
+            let length = bytes[bytes.len() - 8..bytes.len() - 4].try_into().unwrap();
+            bytes.len() - 8 - u32::from_le_bytes(length) as usize
+        };
+        assert!(good[..columns(&good)] == other[..columns(&other)]);
+
+        let error = all_of(&bad).unwrap_err().to_string();
+        assert!(
+            error.contains("its metadata has no checksum"),
+            "{layer}: {error}"
+        );
+        let error = dir.error("query -s bad.parquet -r chr1", None);
+        assert!(
+            error.contains("its metadata has no checksum"),
+            "{layer}: {error}"
+        );
     }
 }
 
