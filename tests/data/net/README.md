@@ -28,3 +28,9 @@ blocks of 0 bases, so that two of its alignments have bases on one side alone:
 chainToAxt -maxGap=100 ties.chain r.2bit q.2bit stdout | axtSort stdin stdout |
   axtToMaf -tPrefix=ref. -qPrefix=qry. stdin r.sizes q.sizes ties.maf
 ```
+
+`gaps.chain` is one long chain with every kind of gap, some over whole tiles of the
+table, and chains that lie in some of its gaps, in each other's gaps and beside each
+other. `gaps.net`, `gaps.parts.chain` and `gaps.tsv` were made of it as `syntenic.net`,
+`net.chain` and `net.tsv` above, for sequences of 17,500,000 (`rA`), 900,000 (`qA`) and
+50,000 bases (`qB`).

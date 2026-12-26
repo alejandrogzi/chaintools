@@ -285,16 +285,7 @@ impl Genomes<'_> {
             ),
         ];
         for (genome, name, size, strand, range, bases) in sides {
-            if let Some(known) = genome.size(name).filter(|known| *known != size) {
-                return Err(ChainError::Unsupported {
-                    msg: format!(
-                        "chain {} says that {} has {size} bases, but the genome has {known}",
-                        chain.id,
-                        String::from_utf8_lossy(name)
-                    )
-                    .into(),
-                });
-            }
+            genome.expect_size(name, size, chain.id)?;
             genome.read_stranded(name, range.clone(), strand == Strand::Minus, bases)?;
         }
         Ok(())

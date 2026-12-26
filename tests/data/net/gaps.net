@@ -1,0 +1,33 @@
+net rA 17500000
+ fill 1000 16301600 qA + 600000 4900 id 11 score 100000 ali 1600 qDup 0 type top
+  gap 1500 16200000 qA + 600500 300
+  gap 16202200 100000 qA + 601500 3000
+   fill 16252200 200 qA + 700000 200 id 12 score 8000 ali 200 qOver 0 qFar 95500 qDup 0 type syn
+ fill 16379000 666488 qA + 1000 228246 id 1 score 900000 ali 138145 qDup 1000 type top
+  gap 16380000 7 qA + 2000 0
+  gap 16384000 262144 qA + 5993 0
+  gap 16646444 50 qA + 6293 40
+  gap 16776216 500 qA + 136055 0
+  gap 16777216 400 qA + 136555 0
+  gap 16778316 262221 qA + 137255 90000
+   fill 16909388 8220 qA - 597800 2200 id 2 score 80000 ali 1300 qOver 0 qFar 370545 qDup 0 type inv
+    gap 16909788 900 qA - 598700 900
+    gap 16911188 6000 qA - 598200 0
+     fill 16912188 2150 qB + 500 510 id 3 score 30000 ali 450 qDup 0 type nonSyn
+      gap 16912388 800 qB + 700 60
+      gap 16913338 900 qB + 910 0
+       fill 16913438 540 qB - 47500 500 id 4 score 20000 ali 500 qOver 0 qFar 46590 qDup 0 type inv
+        gap 16913738 40 qB - 47700 0
+    gap 16917488 20 qA - 597900 0
+   fill 16999388 500 qA + 100000 500 id 5 score 5000 ali 500 qOver 0 qFar 36755 qDup 500 type syn
+   fill 17000388 700 qA + 200000 700 id 6 score 15000 ali 700 qOver 700 qFar 0 qDup 0 type syn
+   fill 17001888 500 qA + 102500 500 id 5 score 5000 ali 500 qOver 0 qFar 34255 qDup 500 type syn
+  gap 17041137 3000 qA + 227855 0
+   fill 17042137 100 qA + 400000 100 id 7 score 12000 ali 100 qOver 0 qFar 172145 qDup 0 type syn
+   fill 17044037 100 qA + 410000 100 id 8 score 3667 ali 100 qOver 0 qFar 182145 qDup 0 type syn
+  gap 17044987 9 qA + 228730 0
+  gap 17044996 11 qA + 228760 5
+  gap 17045407 1 qA + 229165 1
+ fill 17048488 400 qA + 420000 400 id 9 score 4500 ali 400 qDup 0 type top
+ fill 17049488 500 qA + 430000 500 id 10 score 9500 ali 500 qDup 0 type top
+ fill 17051888 400 qA + 423400 400 id 9 score 4500 ali 400 qDup 0 type top

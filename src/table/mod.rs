@@ -52,6 +52,8 @@
 
 mod ask;
 mod net;
+#[cfg(feature = "sequence")]
+mod project;
 mod read;
 mod reader;
 #[cfg(feature = "sequence")]
@@ -61,6 +63,8 @@ mod write;
 
 pub use ask::{Depth, Hit, Hits, Place, Places, Stretch, on_plus};
 pub use net::{Layer, NetInfo, NetInfos, SynClass, read_net_info};
+#[cfg(feature = "sequence")]
+pub use project::{ABSENT, DELETION, Layout, ProjectedWindow, Projector, UNALIGNED};
 pub use read::{Chains, Column, Group, Lists, Table};
 pub use reader::{NetLayerReader, TableReader};
 #[cfg(feature = "sequence")]

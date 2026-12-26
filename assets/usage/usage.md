@@ -133,6 +133,48 @@ For millions of alignments, `with_scoring(false)` leaves out their scores and
 of chains with what the net says of them, and `table::Writer::new(Layer::Net)` makes
 such a table in a program.
 
+For programs that go over all bases of the reference in many species,
+`table::Projector` gives the net layers of the species as one matrix, a row for each
+species in the order asked for and a column for each base, in a buffer that is used
+again:
+
+```rust,no_run
+use chaintools::seq::genome::Genome;
+use chaintools::table::{Layer, Layout, Place, ProjectedWindow, Projector, Store};
+
+let names = ["panTro6", "mm39", "canFam6"].map(str::to_owned);
+let store = Store::open_layer("store".as_ref(), Layer::Net, Some(&names))?;
+let open = |name: &String| Genome::open(format!("{name}.2bit"));
+let genomes = names.iter().map(open).collect::<Result<Vec<_>, _>>()?;
+let tables = store.species.iter().map(|(_, table)| table);
+let projector = Projector::new(tables.zip(&genomes))?;
+
+// `Layout::Rows` has the bases of a species next to each other instead.
+let mut window = ProjectedWindow::new(Layout::Columns);
+for start in (0..64_000_000).step_by(1 << 17) {
+    let place = Place { name: b"chr20".to_vec(), start, end: start + (1 << 17) };
+    projector.project_window(&place, &mut window)?;
+    for of_all_species in window.bytes.chunks_exact(window.rows) {
+        // ...
+    }
+}
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+| byte | what the species has at this base of the reference |
+|:---|:---|
+| `A` `C` `G` `T` `N`, `a` `c` `g` `t` `n` | an aligned base, on the strand of the alignment; soft-masked bases are in lower case |
+| `-` (`DELETION`) | nothing: the base is in a gap of the net's fill in which the query has no bases |
+| `=` (`UNALIGNED`) | not known: the query has other bases in this gap, which are not aligned |
+| `.` (`ABSENT`) | no fill of the net is there |
+
+A base in the gap of a fill has the state of the innermost fill that spans it, also
+where the gap holds other fills beside the base. Two things the net layer cannot tell.
+If a chain has a block of 0 bases next to a gap that holds other fills, the gaps at both
+sides of the block are taken as one. And if the chain of a fill is missing in the layer,
+the rest of the gap that the fill lay in can be `.`. Bases of the query that the
+reference does not have are not in the matrix; `NetLayerReader` gives them.
+
 ### Compressed Files
 
 Every command that writes text compresses it as the name of the output says:

@@ -87,6 +87,18 @@ impl Genome {
         }
     }
 
+    /// Fails if it has a sequence of this name with another size than a chain says:
+    /// it is not the genome that was aligned.
+    pub(crate) fn expect_size(&self, name: &[u8], size: u32, chain: u64) -> Result<(), ChainError> {
+        match self.size(name).filter(|known| *known != size) {
+            None => Ok(()),
+            Some(known) => Err(error(format!(
+                "chain {chain} says that {} has {size} bases, but the genome has {known}",
+                String::from_utf8_lossy(name)
+            ))),
+        }
+    }
+
     /// Every sequence with its length, sorted by name.
     pub fn sequences(&self) -> Result<Vec<(&[u8], u32)>, ChainError> {
         let mut all = match &self.source {
@@ -335,8 +347,8 @@ impl TwoBit {
         out.extend_from_slice(&TWOBIT_QUADS[usize::from(*first)][start % 4..]);
         let whole = out.len();
         out.resize(whole + 4 * rest.len(), 0);
-        for (four, &byte) in out[whole..].chunks_exact_mut(4).zip(rest) {
-            four.copy_from_slice(&TWOBIT_QUADS[usize::from(byte)]);
+        for (four, &byte) in out[whole..].as_chunks_mut::<4>().0.iter_mut().zip(rest) {
+            *four = TWOBIT_QUADS[usize::from(byte)];
         }
         out.truncate(end - start);
 

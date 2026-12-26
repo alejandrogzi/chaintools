@@ -31,6 +31,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   files in between, `cut_chain`, and with the feature `sequence` the modules
   `seq::genome` and `seq::align`. `AlignedSegmentIter::next_into` fills the same
   buffers again and `with_scoring(false)` leaves the scores out.
+- `table::Projector` for library users, with the features `table` and `sequence`: the
+  net layers of many species as a matrix of species and bases of the reference, by rows
+  or by columns, in a buffer that is used again. It tells a deletion from a gap in which
+  the query has other bases, and both from places without a fill.
 - **`convert --to paf`** — chains as PAF lines with `AS:i:`, `cg:Z:` and `ci:i:`.
   `--left-align canonical` puts gaps where `paffy left_align --canonical` does.
 - **Options for `convert --to maf`** — `--reference-prefix`, `--query-prefix`,
