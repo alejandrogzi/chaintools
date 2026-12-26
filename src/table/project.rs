@@ -422,6 +422,8 @@ struct Rows {
 impl Rows {
     fn read(table: &Table, of: usize) -> Result<Self, ChainError> {
         let group = group(table, of);
+        let ahead = group.ahead(Column::RName, Column::ChainQEnd)?;
+        let group = group.with(&ahead);
         let all = group.all();
         let number = |column| group.numbers(column, &all);
         Ok(Rows {
