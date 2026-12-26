@@ -77,7 +77,7 @@ pub enum Format {
 /// Runs the query subcommand.
 pub fn run<W: Write>(args: QueryArgs, stdout: &mut W) -> Result<(), CliError> {
     let encoding = args.compression.encoding(args.output.as_deref())?;
-    if args.places.region.is_empty() && args.places.bed.is_none() {
+    if !args.places.is_somewhere() {
         return Err(CliError::Message(
             "query needs places: --region or --bed".to_owned(),
         ));

@@ -4,12 +4,16 @@
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
+#[cfg(feature = "bam")]
+use chaintools::seq::align::{Aligned, Cigar, Segment, Segments};
+use chaintools::seq::genome::Genome;
 use chaintools::seq::revcomp::reverse_complement_in_place;
 use chaintools::seq::sequence::{SequenceCache, SequenceResolver};
 use chaintools::{ChainError, OwnedChain, Strand, StreamingReader};
 use clap::{Args, ValueEnum};
 
 use super::CliError;
+use super::align::{self, AlignArgs, LayerName};
 use super::output::{CompressArgs, Encoding, Method, open_chains};
 
 /// Command-line arguments for the convert subcommand.
@@ -23,6 +27,7 @@ use super::output::{CompressArgs, Encoding, Method, open_chains};
 /// ```bash
 /// chaintools convert --to vcf -r reference.2bit -q query.2bit -c input.chain -o out.vcf
 /// chaintools convert --to table --species mm39 -c hg38.mm39.all.chain.gz -o store
+/// chaintools convert --to paf --region chr17:7,668,421-7,687,490 -r hg38.2bit -q mm39.2bit -c store
 /// ```
 #[derive(Debug, Args)]
 pub struct ConvertArgs {
@@ -38,8 +43,8 @@ pub struct ConvertArgs {
         short = 'r',
         long = "reference",
         value_name = "PATH",
-        required_if_eq_any([("to", "vcf"), ("to", "maf"), ("to", "bam")]),
-        help = "Path to the reference sequence file (.2bit, .fa, .fasta, .fna, and gzip variants). For vcf, maf and bam."
+        required_if_eq_any([("to", "vcf"), ("to", "maf"), ("to", "paf"), ("to", "bam")]),
+        help = "Path to the reference sequence file (.2bit, .fa, .fasta, .fna, and gzip variants). For vcf, maf, paf and bam."
     )]
     reference: Option<PathBuf>,
 
@@ -47,8 +52,8 @@ pub struct ConvertArgs {
         short = 'q',
         long = "query",
         value_name = "PATH",
-        required_if_eq_any([("to", "vcf"), ("to", "maf"), ("to", "bam")]),
-        help = "Path to the query sequence file (.2bit, .fa, .fasta, .fna, and gzip variants). For vcf, maf and bam."
+        required_if_eq_any([("to", "vcf"), ("to", "maf"), ("to", "paf"), ("to", "bam")]),
+        help = "Path to the query sequence file (.2bit, .fa, .fasta, .fna, and gzip variants). For vcf, maf, paf and bam."
     )]
     query: Option<PathBuf>,
 
@@ -56,7 +61,7 @@ pub struct ConvertArgs {
         short = 'c',
         long = "chain",
         value_name = "PATH",
-        help = "Path to the input .chain file, or for `--to chain` to the table or store. If not provided, chain data is read from standard input."
+        help = "Path to the input .chain file. For `--to chain`, maf and paf also a table or a store. If not provided, chain data is read from standard input."
     )]
     pub(super) chain: Option<PathBuf>,
 
@@ -71,12 +76,25 @@ pub struct ConvertArgs {
     #[arg(
         long = "species",
         value_name = "NAME",
-        help = "For `--to table`: add the chains to a store under this name. For `--to chain`: the species of the store to take."
+        help = "For `--to table`: add the chains to a store under this name. For `--to chain`, maf and paf: the species of the store to take."
     )]
     pub(super) species: Option<String>,
 
     #[command(flatten)]
+    pub(super) align: AlignArgs,
+
+    #[command(flatten)]
     pub(super) compression: CompressArgs,
+}
+
+impl ConvertArgs {
+    /// Whether the input is a table or a store, not a chain file.
+    pub(super) fn is_from_table(&self) -> bool {
+        let is_table = |path: &PathBuf| {
+            path.is_dir() || path.extension().is_some_and(|name| name == "parquet")
+        };
+        self.chain.as_ref().is_some_and(is_table)
+    }
 }
 
 /// Conversion targets supported by `chaintools convert`.
@@ -84,6 +102,8 @@ pub struct ConvertArgs {
 pub enum ConvertTarget {
     Vcf,
     Maf,
+    /// A line for each alignment, with its CIGAR (`cg:Z:`), score and chain id
+    Paf,
     Bam,
     /// A table in a Parquet file, for `query`, `depth` and other programs
     Table,
@@ -96,6 +116,7 @@ impl std::fmt::Display for ConvertTarget {
         match self {
             ConvertTarget::Vcf => f.write_str("vcf"),
             ConvertTarget::Maf => f.write_str("maf"),
+            ConvertTarget::Paf => f.write_str("paf"),
             ConvertTarget::Bam => f.write_str("bam"),
             ConvertTarget::Table => f.write_str("table"),
             ConvertTarget::Chain => f.write_str("chain"),
@@ -127,6 +148,12 @@ where
     E: Write,
 {
     let encoding = output_encoding(&args)?;
+    if let Some(option) = args.align.unfit(args.to) {
+        return Err(CliError::Message(format!(
+            "{option} is not for --to {}",
+            args.to
+        )));
+    }
     let (reference, query) = match (args.to, &args.reference, &args.query) {
         (ConvertTarget::Table | ConvertTarget::Chain, None, None) => {
             return run_table(&args, encoding, stdin, stdout);
@@ -145,10 +172,22 @@ where
             )));
         }
     };
-    if args.species.is_some() {
-        return Err(CliError::Message(
-            "--species is only for --to table and --to chain".to_owned(),
-        ));
+    let with_bases = matches!(args.to, ConvertTarget::Maf | ConvertTarget::Paf);
+    if args.is_from_table() && !with_bases {
+        return Err(CliError::Message(format!(
+            "--to {} reads chain files: `convert --to chain` makes one of a table",
+            args.to
+        )));
+    }
+    for (option, given) in [
+        ("--species", args.species.is_some()),
+        ("--layer", args.align.layer != LayerName::Chains),
+    ] {
+        if given && !args.is_from_table() {
+            return Err(CliError::Message(format!(
+                "{option} is only for --to table and for reading a store, not for a chain file"
+            )));
+        }
     }
     super::ensure_inputs_exist(
         &[("reference", reference), ("query", query)],
@@ -229,6 +268,10 @@ where
     R: BufRead,
     W: Write,
 {
+    if matches!(args.to, ConvertTarget::Maf | ConvertTarget::Paf) {
+        let (reference, query) = (Genome::open(reference)?, Genome::open(query)?);
+        return align::convert(args, (&reference, &query), stdin, writer);
+    }
     let sequences = Sequences {
         reference: SequenceResolver::new(reference)?,
         query: SequenceResolver::new(query)?,
@@ -237,7 +280,7 @@ where
 
     match args.to {
         ConvertTarget::Vcf => convert_vcf(args, stdin, writer, sequences),
-        ConvertTarget::Maf => convert_maf(args, stdin, writer, sequences),
+        ConvertTarget::Maf | ConvertTarget::Paf => unreachable!("they are done"),
         ConvertTarget::Bam => convert_bam(args, stdin, writer, sequences),
         ConvertTarget::Table | ConvertTarget::Chain => unreachable!("they need no sequences"),
     }
@@ -270,20 +313,32 @@ where
 
     let mut records = 0u64;
     let chains = for_each_chain(args, stdin, |chain, offset| {
+        let chain = &chain;
         let reference_id = reference_sequence_id(&header, chain, offset)?;
         let (reference_seq, query_seq) = sequences.fetch_chain(chain)?;
 
-        // One chain's segments are buffered so the QNAME suffix can say whether
-        // the chain was split at all; nothing beyond one chain is held.
-        let mut segments = Vec::new();
-        walk_segments(chain, offset, &reference_seq, &query_seq, |segment| {
-            segments.push(segment);
-            Ok(1)
-        })?;
+        super::validate_block_spans(chain, offset)?;
+        let segments: Vec<Segment> = Segments::new(
+            chain.reference_start..chain.reference_end,
+            chain.query_start..chain.query_end,
+            &chain.blocks,
+            None,
+        )?
+        .collect();
 
         let split = segments.len() > 1;
         for (index, segment) in segments.iter().enumerate() {
-            let record = bam_record(chain, reference_id, segment, split.then_some(index + 1))?;
+            let first = (segment.reference.start - chain.reference_start) as usize;
+            let reference_bases = &reference_seq[first..][..segment.reference.len()];
+            let first = (segment.query.start - chain.query_start) as usize;
+            let query_bases = &query_seq[first..][..segment.query.len()];
+            let cigar = Aligned::new(segment, &chain.blocks, reference_bases, query_bases);
+            let record = bam_record(
+                chain,
+                reference_id,
+                (segment.reference.start, query_bases, &cigar.cigar(false)),
+                split.then_some(index + 1),
+            )?;
             bam_writer.write_alignment_record(&header, &record)?;
             records += 1;
         }
@@ -361,7 +416,7 @@ fn reference_sequence_id(
 fn bam_record(
     chain: &OwnedChain,
     reference_id: usize,
-    segment: &AlignedSegment,
+    (reference_start, bases, cigar): (u32, &[u8], &Cigar),
     segment_index: Option<usize>,
 ) -> Result<noodles_sam::alignment::RecordBuf, CliError> {
     use noodles_core::Position;
@@ -376,7 +431,7 @@ fn bam_record(
         write!(&mut name, ".{index}").expect("writing to Vec cannot fail");
     }
 
-    let start = Position::new(segment.reference_start as usize + 1).ok_or_else(|| {
+    let start = Position::new(reference_start as usize + 1).ok_or_else(|| {
         CliError::Message("BAM alignment start overflows a 1-based position".to_owned())
     })?;
     let flags = match chain.query_strand {
@@ -384,12 +439,7 @@ fn bam_record(
         Strand::Minus => Flags::REVERSE_COMPLEMENTED,
     };
     // BAM encodes SEQ in 4 bits per base, which has no lowercase form.
-    let bases: Vec<u8> = segment
-        .query_text
-        .iter()
-        .filter(|base| **base != b'-')
-        .map(u8::to_ascii_uppercase)
-        .collect();
+    let bases = bases.to_ascii_uppercase();
 
     Ok(RecordBuf::builder()
         .set_name(name)
@@ -397,38 +447,31 @@ fn bam_record(
         .set_reference_sequence_id(reference_id)
         .set_alignment_start(start)
         .set_mapping_quality(MappingQuality::new(0).expect("0 is a valid mapping quality"))
-        .set_cigar(segment_cigar(segment).into())
+        .set_cigar(bam_cigar(cigar).into())
         .set_sequence(bases.into())
         .build())
 }
 
-/// Derives an `=`/`X`/`I`/`D` CIGAR from a segment's two aligned rows.
+/// The operations of a segment as the BAM writer has them.
 ///
 /// The exact bases are known, so matches and mismatches are distinguished
-/// instead of being collapsed into `M`. One-sided chain gaps appear as `-` in one
-/// row and become `I`/`D`; no secondary alignment is computed.
+/// instead of being collapsed into `M`. One-sided chain gaps become `I`/`D`; no
+/// secondary alignment is computed.
 #[cfg(feature = "bam")]
-fn segment_cigar(segment: &AlignedSegment) -> Vec<noodles_sam::alignment::record::cigar::Op> {
+fn bam_cigar(cigar: &Cigar) -> Vec<noodles_sam::alignment::record::cigar::Op> {
+    use chaintools::seq::align::Op::{Deletion, Insertion, Match, Mismatch};
     use noodles_sam::alignment::record::cigar::{Op, op::Kind};
 
-    let mut ops: Vec<Op> = Vec::new();
-    for (&reference_base, &query_base) in segment.reference_text.iter().zip(&segment.query_text) {
-        let kind = if reference_base == b'-' {
-            Kind::Insertion
-        } else if query_base == b'-' {
-            Kind::Deletion
-        } else if reference_base.eq_ignore_ascii_case(&query_base) {
-            Kind::SequenceMatch
-        } else {
-            Kind::SequenceMismatch
+    let ops = cigar.ops.iter().map(|(op, length)| {
+        let kind = match op {
+            Match => Kind::SequenceMatch,
+            Mismatch => Kind::SequenceMismatch,
+            Insertion => Kind::Insertion,
+            Deletion => Kind::Deletion,
         };
-
-        match ops.last_mut() {
-            Some(last) if last.kind() == kind => *last = Op::new(kind, last.len() + 1),
-            _ => ops.push(Op::new(kind, 1)),
-        }
-    }
-    ops
+        Op::new(kind, *length as usize)
+    });
+    ops.collect()
 }
 
 #[cfg(not(feature = "bam"))]
@@ -510,6 +553,7 @@ where
 
     let mut records = 0u64;
     let chains = for_each_chain(args, stdin, |chain, offset| {
+        let chain = &chain;
         let (reference_seq, query_seq) = sequences.fetch_chain(chain)?;
         records += write_chain_variants(writer, chain, offset, &reference_seq, &query_seq)?;
         Ok(())
@@ -523,10 +567,14 @@ where
 ///
 /// One chain is held at a time: it is read, converted, and dropped before the
 /// next header is parsed.
-fn for_each_chain<R, F>(args: &ConvertArgs, stdin: &mut R, mut emit: F) -> Result<u64, CliError>
+pub(super) fn for_each_chain<R, F>(
+    args: &ConvertArgs,
+    stdin: &mut R,
+    mut emit: F,
+) -> Result<u64, CliError>
 where
     R: BufRead,
-    F: FnMut(&OwnedChain, usize) -> Result<(), CliError>,
+    F: FnMut(OwnedChain, usize) -> Result<(), CliError>,
 {
     if let Some(path) = &args.chain {
         drive_chains(&mut open_chains(path)?, &mut emit)
@@ -538,13 +586,13 @@ where
 fn drive_chains<R, F>(reader: &mut StreamingReader<R>, emit: &mut F) -> Result<u64, CliError>
 where
     R: BufRead,
-    F: FnMut(&OwnedChain, usize) -> Result<(), CliError>,
+    F: FnMut(OwnedChain, usize) -> Result<(), CliError>,
 {
     let mut chains = 0u64;
     while let Some(header) = reader.next_header()? {
         let offset = header.offset;
         let blocks = reader.read_blocks(offset)?;
-        emit(&header.into_chain(blocks), offset)?;
+        emit(header.into_chain(blocks), offset)?;
         chains += 1;
     }
     Ok(chains)
@@ -800,226 +848,6 @@ fn write_vcf_record<W: Write>(
     Ok(())
 }
 
-/// Streams chains and writes a pairwise MAF.
-fn convert_maf<R, W>(
-    args: &ConvertArgs,
-    stdin: &mut R,
-    writer: &mut W,
-    mut sequences: Sequences,
-) -> Result<(), CliError>
-where
-    R: BufRead,
-    W: Write,
-{
-    writeln!(
-        writer,
-        "##maf version=1 scoring=chain\n# chaintools {}\n",
-        env!("CARGO_PKG_VERSION")
-    )?;
-
-    let mut stanzas = 0u64;
-    let chains = for_each_chain(args, stdin, |chain, offset| {
-        let (reference_seq, query_seq) = sequences.fetch_chain(chain)?;
-        stanzas += walk_segments(chain, offset, &reference_seq, &query_seq, |segment| {
-            flush_stanza(writer, chain, &segment)
-        })?;
-        Ok(())
-    })?;
-
-    super::log_summary("convert", &[("chains", chains), ("records", stanzas)]);
-    Ok(())
-}
-
-/// One gap-aware pairwise alignment segment of a chain.
-///
-/// This is the unit both MAF and BAM emit: a run of the chain that has a
-/// continuous base-level alignment, ending wherever the chain stops defining one.
-/// Text is accumulated verbatim from the fetched sequences (soft-masking
-/// included) so that stripping `-` reproduces the declared source interval
-/// exactly. `start`/`size` are in each row's declared orientation: for a `-`
-/// query that is the chain's own query coordinate space, which is already what
-/// MAF asks for.
-struct AlignedSegment {
-    reference_start: u32,
-    query_start: u32,
-    reference_size: u32,
-    query_size: u32,
-    reference_text: Vec<u8>,
-    query_text: Vec<u8>,
-}
-
-impl AlignedSegment {
-    fn new(reference_start: u32, query_start: u32) -> Self {
-        AlignedSegment {
-            reference_start,
-            query_start,
-            reference_size: 0,
-            query_size: 0,
-            reference_text: Vec::new(),
-            query_text: Vec::new(),
-        }
-    }
-
-    fn push_aligned(&mut self, reference: &[u8], query: &[u8]) {
-        self.reference_text.extend_from_slice(reference);
-        self.query_text.extend_from_slice(query);
-        self.reference_size += reference.len() as u32;
-        self.query_size += query.len() as u32;
-    }
-
-    /// Adds unaligned reference bases against `-` on the query row.
-    fn push_reference_gap(&mut self, reference: &[u8]) {
-        self.reference_text.extend_from_slice(reference);
-        self.query_text
-            .extend(std::iter::repeat_n(b'-', reference.len()));
-        self.reference_size += reference.len() as u32;
-    }
-
-    /// Adds unaligned query bases against `-` on the reference row.
-    fn push_query_gap(&mut self, query: &[u8]) {
-        self.query_text.extend_from_slice(query);
-        self.reference_text
-            .extend(std::iter::repeat_n(b'-', query.len()));
-        self.query_size += query.len() as u32;
-    }
-
-    fn is_empty(&self) -> bool {
-        self.reference_text.is_empty() && self.query_text.is_empty()
-    }
-}
-
-/// Walks a chain's blocks and hands each aligned segment to `emit`.
-///
-/// Aligned blocks and one-sided gaps extend the current segment; a gap on both
-/// sides ends it, because a chain records no alignment path through such a gap.
-/// Returns the sum of the counts `emit` reports. MAF and BAM split identically,
-/// so they share this walk and differ only in what they do with a segment.
-fn walk_segments<F>(
-    chain: &OwnedChain,
-    offset: usize,
-    reference_seq: &[u8],
-    query_seq: &[u8],
-    mut emit: F,
-) -> Result<u64, CliError>
-where
-    F: FnMut(AlignedSegment) -> Result<u64, CliError>,
-{
-    let mut emitted = 0u64;
-    let mut segment = AlignedSegment::new(chain.reference_start, chain.query_start);
-    let mut reference_pos = chain.reference_start;
-    let mut query_pos = chain.query_start;
-    let last = chain.blocks.len().saturating_sub(1);
-
-    for (index, block) in chain.blocks.iter().enumerate() {
-        let size = block.size as usize;
-        let reference_off = (reference_pos - chain.reference_start) as usize;
-        let query_off = (query_pos - chain.query_start) as usize;
-        segment.push_aligned(
-            slice(reference_seq, reference_off, size, offset, "reference")?,
-            slice(query_seq, query_off, size, offset, "query")?,
-        );
-
-        let reference_gap = block.gap_reference as usize;
-        let query_gap = block.gap_query as usize;
-        reference_pos += block.size + block.gap_reference;
-        query_pos += block.size + block.gap_query;
-
-        if index == last {
-            break;
-        }
-        if reference_gap > 0 && query_gap > 0 {
-            // ponytail: chain does not define an alignment path through a
-            // dual-sided gap; split here rather than inventing one. Upgrade path
-            // is a local aligner over the two unaligned intervals, which is a
-            // different tool's job.
-            let finished =
-                std::mem::replace(&mut segment, AlignedSegment::new(reference_pos, query_pos));
-            emitted += emit_non_empty(&mut emit, finished)?;
-        } else if reference_gap > 0 {
-            segment.push_reference_gap(slice(
-                reference_seq,
-                reference_off + size,
-                reference_gap,
-                offset,
-                "reference gap",
-            )?);
-        } else if query_gap > 0 {
-            segment.push_query_gap(slice(
-                query_seq,
-                query_off + size,
-                query_gap,
-                offset,
-                "query gap",
-            )?);
-        }
-    }
-
-    verify_walk_end(chain, offset, reference_pos, query_pos)?;
-    emitted += emit_non_empty(&mut emit, segment)?;
-    Ok(emitted)
-}
-
-/// Hands a segment to `emit` unless it carries no alignment columns.
-fn emit_non_empty<F>(emit: &mut F, segment: AlignedSegment) -> Result<u64, CliError>
-where
-    F: FnMut(AlignedSegment) -> Result<u64, CliError>,
-{
-    if segment.is_empty() {
-        return Ok(0);
-    }
-    emit(segment)
-}
-
-/// Writes one MAF stanza.
-fn flush_stanza<W: Write>(
-    writer: &mut W,
-    chain: &OwnedChain,
-    stanza: &AlignedSegment,
-) -> Result<u64, CliError> {
-    writeln!(writer, "a score={} chain_id={}", chain.score, chain.id)?;
-    write_maf_row(
-        writer,
-        &chain.reference_name,
-        stanza.reference_start,
-        stanza.reference_size,
-        chain.reference_strand,
-        chain.reference_size,
-        &stanza.reference_text,
-    )?;
-    write_maf_row(
-        writer,
-        &chain.query_name,
-        stanza.query_start,
-        stanza.query_size,
-        chain.query_strand,
-        chain.query_size,
-        &stanza.query_text,
-    )?;
-    writer.write_all(b"\n")?;
-    Ok(1)
-}
-
-fn write_maf_row<W: Write>(
-    writer: &mut W,
-    src: &[u8],
-    start: u32,
-    size: u32,
-    strand: Strand,
-    src_size: u32,
-    text: &[u8],
-) -> Result<(), CliError> {
-    writer.write_all(b"s ")?;
-    writer.write_all(src)?;
-    write!(
-        writer,
-        " {start} {size} {} {src_size} ",
-        strand_symbol(strand)
-    )?;
-    writer.write_all(text)?;
-    writer.write_all(b"\n")?;
-    Ok(())
-}
-
 fn strand_symbol(strand: Strand) -> char {
     match strand {
         Strand::Plus => '+',
@@ -1133,6 +961,7 @@ mod tests {
                 species: None,
                 chain: None,
                 output: None,
+                align: AlignArgs::default(),
                 compression: CompressArgs::default(),
             },
             &mut stdin,
@@ -1701,6 +1530,7 @@ mod tests {
                 species: None,
                 chain: None,
                 output: None,
+                align: AlignArgs::default(),
                 compression: CompressArgs::default(),
             },
             &mut stdin,
@@ -1725,6 +1555,7 @@ mod tests {
                 species: None,
                 chain: None,
                 output: None,
+                align: AlignArgs::default(),
                 compression: CompressArgs {
                     gzip: true,
                     ..CompressArgs::default()
@@ -1755,6 +1586,7 @@ mod tests {
                 species: None,
                 chain: None,
                 output: None,
+                align: AlignArgs::default(),
                 compression: CompressArgs::default(),
             },
             &mut stdin,
@@ -1779,6 +1611,7 @@ mod tests {
                 species: None,
                 chain: None,
                 output: None,
+                align: AlignArgs::default(),
                 compression: CompressArgs::default(),
             },
             &mut stdin,
@@ -1803,6 +1636,7 @@ mod tests {
                 species: None,
                 chain: None,
                 output: None,
+                align: AlignArgs::default(),
                 compression: CompressArgs::default(),
             },
             &mut stdin,
@@ -1830,6 +1664,7 @@ mod tests {
                 species: None,
                 chain: Some(chain_path.clone()),
                 output: Some(chain_path),
+                align: AlignArgs::default(),
                 compression: CompressArgs::default(),
             },
             &mut stdin,
@@ -1861,6 +1696,7 @@ mod tests {
                 species: None,
                 chain: Some(chain_path),
                 output: Some(output_path.clone()),
+                align: AlignArgs::default(),
                 compression: CompressArgs::default(),
             },
             &mut stdin,

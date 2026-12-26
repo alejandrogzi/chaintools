@@ -301,6 +301,21 @@ pub fn write_items<W: Write>(
     fill: impl Fn(usize, &mut Vec<u8>) + Sync,
     writer: &mut W,
 ) -> Result<(), CliError> {
+    let fill = |n: usize, text: &mut Vec<u8>| {
+        fill(n, text);
+        Ok(())
+    };
+    try_write_items(count, length, fill, writer)
+}
+
+/// [`write_items`] for items that can fail. What comes before the first that does is
+/// written.
+pub fn try_write_items<W: Write>(
+    count: usize,
+    length: impl Fn(usize) -> usize,
+    fill: impl Fn(usize, &mut Vec<u8>) -> Result<(), CliError> + Sync,
+    writer: &mut W,
+) -> Result<(), CliError> {
     /// Some of the items, and the bytes of their text.
     #[derive(Default)]
     struct Items {
@@ -323,12 +338,19 @@ pub fn write_items<W: Write>(
         |items| items.bytes,
         &|items: &mut Items| {
             items.out.reserve(items.bytes);
-            items.numbers.clone().for_each(|n| fill(n, &mut items.out));
+            items.numbers.clone().try_for_each(|n| {
+                let before = items.out.len();
+                let filled = fill(n, &mut items.out);
+                if filled.is_err() {
+                    items.out.truncate(before);
+                }
+                filled
+            })
         },
-        |items, ()| {
+        |items, filled| {
             writer.write_all(&items.out)?;
             empty(&mut items.out);
-            Ok(())
+            filled
         },
     )
 }

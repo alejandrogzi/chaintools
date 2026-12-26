@@ -5,7 +5,7 @@ use std::error::Error;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
-use chaintools::table::Store;
+use chaintools::table::{Layer, Store};
 use clap::Args;
 use duckdb::arrow::util::display::{ArrayFormatter, FormatOptions};
 use duckdb::core::{DataChunkHandle, LogicalTypeHandle, LogicalTypeId};
@@ -14,35 +14,27 @@ use duckdb::vtab::arrow::WritableVector;
 use duckdb::{Config, Connection};
 
 use super::CliError;
+use super::align::LayerName;
 use super::output::{CompressArgs, threads};
+use super::table::{Named, PlaceArgs};
 
 /// Command-line arguments for the sql subcommand.
 ///
 /// Asks the tables of a store in SQL, with DuckDB. There are three views, `chains`,
 /// `blocks` and `tiles`, and `blocks_at(name, start, end)` for the blocks of a place.
+/// With --region or --bed the views have only the chains, blocks and tiles that touch
+/// these places, which are in the table `places`.
 ///
 /// # Examples
 ///
 /// ```bash
 /// chaintools sql --store store "SELECT species, count(*) FROM chains GROUP BY ALL"
+/// chaintools sql --store store --layer net "SELECT net_type, count(*) FROM chains GROUP BY ALL"
 /// ```
 #[derive(Debug, Args)]
 pub struct SqlArgs {
-    #[arg(
-        short = 's',
-        long = "store",
-        value_name = "PATH",
-        help = "Folder with the tables of one or more species, as written by `convert --to table --species`, or one .parquet file."
-    )]
-    store: PathBuf,
-
-    #[arg(
-        long = "species",
-        value_name = "NAMES",
-        value_delimiter = ',',
-        help = "Only these species, separated by commas. By default all in the store."
-    )]
-    species: Option<Vec<String>>,
+    #[command(flatten)]
+    places: PlaceArgs,
 
     #[arg(
         long = "memory",
@@ -78,9 +70,15 @@ pub fn run<R: BufRead, W: Write>(
     stdout: &mut W,
 ) -> Result<(), CliError> {
     let encoding = args.compression.encoding(args.output.as_deref())?;
-    super::ensure_inputs_exist(&[("store", &args.store)], &[])?;
     // This also sees that they are tables and against the same reference.
-    let store = Store::open(&args.store, args.species.as_deref())?;
+    let store = args.places.open()?;
+    let named = args.places.places(&store)?;
+    if args.places.layer == LayerName::Net {
+        // DuckDB does not know the checksums. Reading all of a net layer takes a
+        // moment; for all chains it can be many gigabytes.
+        let mut tables = store.species.iter();
+        tables.try_for_each(|(_, table)| table.verify())?;
+    }
     if let Some(output) = &args.output {
         for (_, table) in &store.species {
             super::validate_distinct_paths("--output", output, Some(table.path()))?;
@@ -96,11 +94,12 @@ pub fn run<R: BufRead, W: Write>(
     };
     log::info!(
         "sql: store={}, species={}",
-        args.store.display(),
+        args.places.store.display(),
         store.species.len()
     );
 
-    let database = open(&store, args.memory.as_deref()).map_err(error)?;
+    let named = args.places.is_somewhere().then_some(&named);
+    let database = open(&store, args.memory.as_deref(), named).map_err(error)?;
     let mut statement = database
         .prepare(&question)
         .map_err(|problem| match problem {
@@ -147,8 +146,8 @@ fn error(error: duckdb::Error) -> CliError {
     CliError::Message(error.to_string())
 }
 
-/// A database in memory with the views of the store.
-fn open(store: &Store, memory: Option<&str>) -> duckdb::Result<Connection> {
+/// A database in memory with the views of the store, or of what it has at `places`.
+fn open(store: &Store, memory: Option<&str>, places: Option<&Named>) -> duckdb::Result<Connection> {
     // What does not fit into the memory allowed goes there. DuckDB removes it.
     let spill = std::env::temp_dir().join(format!("chaintools-sql-{}", std::process::id()));
     let config = Config::default().with("temp_directory", spill.to_string_lossy())?;
@@ -159,7 +158,7 @@ fn open(store: &Store, memory: Option<&str>) -> duckdb::Result<Connection> {
         database.execute_batch(&format!("SET memory_limit = {}", quoted(memory)))?;
     }
     // One SELECT for each species: a file need not be in a folder with its name.
-    let tiles: Vec<String> = store
+    let tables: Vec<String> = store
         .species
         .iter()
         .map(|(name, table)| {
@@ -170,36 +169,99 @@ fn open(store: &Store, memory: Option<&str>) -> duckdb::Result<Connection> {
             )
         })
         .collect();
+    let net = match store.species.first() {
+        Some((_, table)) if table.layer() == Layer::Net => {
+            ", net_level, syn_class, ['top', 'syn', 'inv', 'nonSyn'][syn_class] AS net_type,
+               is_rbest, fill_score"
+        }
+        _ => "",
+    };
+    if let Some(named) = places {
+        database.execute_batch(
+            "CREATE TABLE places(r_name VARCHAR, r_start BIGINT, r_end BIGINT, name VARCHAR)",
+        )?;
+        let mut rows = database.appender("places")?;
+        for (place, name) in named.places.iter().zip(&named.names) {
+            let text = String::from_utf8_lossy;
+            rows.append_row(duckdb::params![
+                text(&place.name),
+                place.start,
+                place.end,
+                text(name)
+            ])?;
+        }
+        rows.flush()?;
+        drop(rows);
+        // The part of each place in each tile, to compare only what is in the same.
+        database.execute_batch(
+            "CREATE TABLE place_tiles AS
+               SELECT DISTINCT r_name, tile::INTEGER AS tile, greatest(r_start, tile << 17) AS p_start,
+                 least(r_end, (tile + 1) << 17) AS p_end
+               FROM (SELECT *, unnest(range(r_start >> 17, ((r_end - 1) >> 17) + 1)) AS tile
+                 FROM places)",
+        )?;
+    }
+    let at_places = places.is_some();
+    // A row of `tiles` is there if any place touches its tile, a chain if one touches
+    // its span, and a block if one touches the block.
+    let touching = |from: &str, start: &str, end: &str| match at_places {
+        true => format!(
+            "{from} AS x SEMI JOIN place_tiles AS p ON x.r_name = p.r_name AND x.tile = p.tile
+               AND x.{start} < p.p_end AND x.{end} > p.p_start"
+        ),
+        false => from.to_owned(),
+    };
+    let tiles = match at_places {
+        true => format!(
+            "SELECT x.* FROM ({}) AS x SEMI JOIN place_tiles AS p
+               ON x.r_name = p.r_name AND x.tile = p.tile",
+            tables.join(" UNION ALL ")
+        ),
+        false => tables.join(" UNION ALL "),
+    };
+    let net_columns = match net {
+        "" => "",
+        _ => ", net_level, syn_class, is_rbest, fill_score",
+    };
+    let blocks = format!(
+        "(SELECT species, chain, id, score, r_name, tile, r AS r_start, r + bases AS r_end,
+            q_name, q_strand,
+            if(q_strand = '-', q_size - q - bases, q) AS q_start,
+            if(q_strand = '-', q_size - q, q + bases) AS q_end{net}
+          FROM (
+            SELECT species, chain, id, score, r_name, tile, q_name, q_size, q_strand,
+              unnest(block_starts(r_start, size, dr)) AS r,
+              unnest(block_starts(q_start, size, dq)) AS q,
+              unnest(size)::BIGINT AS bases{net_columns}
+            FROM tiles WHERE aligned > 0)
+          WHERE bases > 0)"
+    );
+    // Every chain has one row in the tile where it begins, but that is not at a place
+    // for all that touch one.
+    let (distinct, first) = match at_places {
+        true => ("DISTINCT", ""),
+        false => ("", "WHERE tile = chain_r_start >> 17"),
+    };
     database.execute_batch(&format!(
         "SET threads = {};
          SET preserve_insertion_order = false;
          -- Nothing is to be loaded from the network unless the question says so.
          SET autoinstall_known_extensions = false;
-         CREATE VIEW tiles AS {};
+         CREATE VIEW tiles AS {tiles};
          CREATE VIEW chains AS
-           SELECT species, chain, id, score, r_name, r_size, r_strand,
+           SELECT {distinct} species, chain, id, score, r_name, r_size, r_strand,
              chain_r_start AS r_start, chain_r_end AS r_end, q_name, q_size, q_strand,
              if(q_strand = '-', q_size - chain_q_end, chain_q_start) AS q_start,
-             if(q_strand = '-', q_size - chain_q_start, chain_q_end) AS q_end
-           FROM tiles WHERE tile = chain_r_start >> 17;
-         CREATE VIEW blocks AS
-           SELECT species, chain, id, score, r_name, tile, r AS r_start, r + bases AS r_end,
-             q_name, q_strand,
-             if(q_strand = '-', q_size - q - bases, q) AS q_start,
-             if(q_strand = '-', q_size - q, q + bases) AS q_end
-           FROM (
-             SELECT species, chain, id, score, r_name, tile, q_name, q_size, q_strand,
-               unnest(block_starts(r_start, size, dr)) AS r,
-               unnest(block_starts(q_start, size, dq)) AS q,
-               unnest(size)::BIGINT AS bases
-             FROM tiles WHERE aligned > 0)
-           WHERE bases > 0;
+             if(q_strand = '-', q_size - chain_q_start, chain_q_end) AS q_end{net}
+           FROM {} {first};
+         CREATE VIEW blocks AS SELECT * FROM {};
          CREATE MACRO blocks_at(name, first, last) AS TABLE
            SELECT * FROM blocks WHERE r_name = name
              AND tile BETWEEN first >> 17 AND (last - 1) >> 17
              AND r_start < last AND r_end > first;",
         threads(),
-        tiles.join(" UNION ALL ")
+        touching("tiles", "chain_r_start", "chain_r_end"),
+        touching(&blocks, "r_start", "r_end"),
     ))?;
     Ok(database)
 }

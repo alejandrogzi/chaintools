@@ -111,7 +111,7 @@ pub fn run<W: Write>(args: DepthArgs, stdout: &mut W) -> Result<(), CliError> {
     let encoding = args.compression.encoding(args.output.as_deref())?;
     let store = args.places.open()?;
     let mut places = args.places.places(&store)?.places;
-    if args.places.region.is_empty() && args.places.bed.is_none() {
+    if !args.places.is_somewhere() {
         let whole = store.sequences()?.into_iter();
         places = whole
             .map(|(name, end)| Place {

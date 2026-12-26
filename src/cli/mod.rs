@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Alejandro Gonzales-Irribarren <alejandrxgzi@gmail.com>
 // Distributed under the terms of the Apache License, Version 2.0.
 
+mod align;
 pub mod anti_repeat;
 mod batch;
 pub mod bed;
@@ -81,7 +82,7 @@ enum Command {
     Bed(bed::BedArgs),
     #[command(about = "Compare exact mappings, coverage, ambiguity, and continuity")]
     Compare(compare::CompareArgs),
-    #[command(about = "Convert chain files to VCF, MAF, BAM, or a table, and back")]
+    #[command(about = "Convert chain files to VCF, MAF, PAF, BAM, or a table, and back")]
     Convert(convert::ConvertArgs),
     #[command(about = "Measure annotation feature coverage by aligned chain blocks")]
     Coverage(coverage::CoverageArgs),
