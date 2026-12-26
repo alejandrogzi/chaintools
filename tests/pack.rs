@@ -186,6 +186,21 @@ fn a_file_that_promises_a_seek_table_has_it() {
     cut(&[&start, MORE], "nothing behind the promise");
     let ours = [&start, MORE, table].concat();
     whole(&[&ours], &[short], "one frame");
+    // The table of a very large file is longer than what is held of another frame.
+    let entries = vec![0; (33 << 20) + 5];
+    let length = (entries.len() as u32 + 4).to_le_bytes();
+    let last = &table[table.len() - 4..];
+    let long_table = [&table[..4], &length, &entries, last].concat();
+    whole(&[&start, MORE, &long_table], &[short], "a long table");
+    whole(
+        &[&start, MORE, &long_table, &start],
+        &[short, short],
+        "a long table, joined",
+    );
+    cut(
+        &[&start, MORE, &long_table, &start, MORE],
+        "behind a long table",
+    );
     for (what, next, text) in [
         ("a short frame", sized(short), short),
         (

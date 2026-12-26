@@ -61,7 +61,8 @@ const BGZF_END: [u8; 28] = [
     0, 0,
 ];
 
-/// The last bytes of zstd's seekable format.
+/// The first and the last bytes of a seek table of zstd's seekable format.
+const TABLE: [u8; 4] = 0x184D_2A5Eu32.to_le_bytes();
 const SEEKABLE: [u8; 4] = 0x8F92_EAB1u32.to_le_bytes();
 /// A frame that readers skip, with the word `more`. Programs whose frames have any length put it
 /// behind the first of them: it says that a seek table has to come, so that a file that is cut
@@ -747,7 +748,11 @@ impl Feed {
                 };
                 return if closed { Ok(()) } else { Err(cut_off()) };
             }
-            if other || ended || (format == Format::Zstd && held.len() - cut > LONGEST as usize) {
+            // The table of a very large file is long too, and has to be seen as a whole.
+            let is_long = format == Format::Zstd
+                && held.len() - cut > LONGEST as usize
+                && !held[cut..].starts_with(&TABLE);
+            if other || ended || is_long {
                 // Not in small blocks or frames, or cut off: the usual readers, which also say what
                 // is wrong.
                 match format {
