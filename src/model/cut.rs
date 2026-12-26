@@ -47,19 +47,7 @@ use crate::model::block::Block;
 /// # Ok::<(), chaintools::ChainError>(())
 /// ```
 pub fn cut_chain(chain: &OwnedChain, window: Range<u32>) -> Result<Option<OwnedChain>, ChainError> {
-    let (inner, last) = match chain.blocks.split_last() {
-        Some((last, inner)) => (inner, u64::from(last.size)),
-        None => (&[][..], 0),
-    };
-    let ends_at = |start: u32, end: u32, gap: fn(&Block) -> u32| {
-        let inner = inner.iter();
-        let inner = inner.map(|block| u64::from(block.size) + u64::from(gap(block)));
-        u64::from(start) + inner.sum::<u64>() + last == u64::from(end)
-    };
-    if !ends_at(chain.reference_start, chain.reference_end, |block| {
-        block.gap_reference
-    }) || !ends_at(chain.query_start, chain.query_end, |block| block.gap_query)
-    {
+    if !fills_its_span(chain) {
         return Err(ChainError::Unsupported {
             msg: format!("the blocks of chain {} do not fill its span", chain.id).into(),
         });
@@ -70,7 +58,7 @@ pub fn cut_chain(chain: &OwnedChain, window: Range<u32>) -> Result<Option<OwnedC
     let mut cut = Cut::new(window);
     let (mut r, mut q) = (chain.reference_start, chain.query_start);
     // The last has no gap behind it, whatever it says.
-    for block in inner {
+    for block in &chain.blocks[..chain.blocks.len().saturating_sub(1)] {
         if r >= cut.window.end {
             break;
         }
@@ -82,6 +70,23 @@ pub fn cut_chain(chain: &OwnedChain, window: Range<u32>) -> Result<Option<OwnedC
         cut.block(r, q, last.size, false);
     }
     Ok(cut.done(chain))
+}
+
+/// Whether the blocks and the gaps between them end where the chain does. If so, no
+/// position that is calculated from them is out of range.
+pub(crate) fn fills_its_span(chain: &OwnedChain) -> bool {
+    let (inner, last) = match chain.blocks.split_last() {
+        Some((last, inner)) => (inner, u64::from(last.size)),
+        None => (&[][..], 0),
+    };
+    let ends_at = |start: u32, end: u32, gap: fn(&Block) -> u32| {
+        let inner = inner.iter();
+        let inner = inner.map(|block| u64::from(block.size) + u64::from(gap(block)));
+        u64::from(start) + inner.sum::<u64>() + last == u64::from(end)
+    };
+    ends_at(chain.reference_start, chain.reference_end, |block| {
+        block.gap_reference
+    }) && ends_at(chain.query_start, chain.query_end, |block| block.gap_query)
 }
 
 /// Collects the blocks of a chain that are in a window.

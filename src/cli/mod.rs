@@ -6,6 +6,7 @@ pub mod anti_repeat;
 mod batch;
 pub mod bed;
 pub mod compare;
+pub mod compose;
 pub mod convert;
 pub mod coverage;
 #[cfg(feature = "table")]
@@ -82,6 +83,8 @@ enum Command {
     Bed(bed::BedArgs),
     #[command(about = "Compare exact mappings, coverage, ambiguity, and continuity")]
     Compare(compare::CompareArgs),
+    #[command(about = "Make chains from A to C of chains from A to B and from B to C")]
+    Compose(compose::ComposeArgs),
     #[command(about = "Convert chain files to VCF, MAF, PAF, BAM, or a table, and back")]
     Convert(convert::ConvertArgs),
     #[command(about = "Measure annotation feature coverage by aligned chain blocks")]
@@ -119,6 +122,7 @@ impl std::fmt::Display for Command {
             Command::AntiRepeat(_) => f.write_str("antirepeat"),
             Command::Bed(_) => f.write_str("bed"),
             Command::Compare(_) => f.write_str("compare"),
+            Command::Compose(_) => f.write_str("compose"),
             Command::Convert(_) => f.write_str("convert"),
             Command::Coverage(_) => f.write_str("coverage"),
             #[cfg(feature = "table")]
@@ -236,6 +240,7 @@ where
         Command::AntiRepeat(args) => anti_repeat::run(args, stdin, stdout, stderr),
         Command::Bed(args) => bed::run(args, stdin, stdout, stderr),
         Command::Compare(args) => compare::run(args, stdin, stdout, stderr),
+        Command::Compose(args) => compose::run(args, stdin, stdout),
         Command::Convert(args) => convert::run(args, stdin, stdout, stderr),
         Command::Coverage(args) => coverage::run(args, stdin, stdout, stderr),
         #[cfg(feature = "table")]

@@ -43,6 +43,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   net. Without them the output is the same as before.
 - **`--region` and `--bed`** for `convert --to maf` and `--to paf`, from a chain
   file or a table.
+- **`compose`** — makes chains from A to C of chains from A to B and from B to C, one
+  for each two chains that share an aligned base of B. `--score` calculates their
+  scores. For library users `compose_chains` and `Composer`.
 - **The net layer** — a second table for each species, `net_chains.parquet`, with
   the parts of its chains that a net uses, their level, type and score in the net
   and whether they are reciprocal best. `convert --to table --layer net` writes it
