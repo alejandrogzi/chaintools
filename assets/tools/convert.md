@@ -104,17 +104,17 @@ The whole file is in memory while a table is written or turned back into chains.
 
 | Column | Meaning |
 |:---|:---|
-| `t_name`, `tile` | Sequence of the reference and number of the tile: position / 131072. The rows are in this order |
+| `r_name`, `tile` | Sequence of the reference and number of the tile: position / 131072. The rows are in this order |
 | `chain` | Number of the chain in its file, from 0 |
-| `t_start`, `q_start` | Where the first block of the row begins |
-| `t_gap`, `q_gap` | The gap before that block; 0 at the start of a chain and where a block goes on |
+| `r_start`, `q_start` | Where the first block of the row begins |
+| `r_gap`, `q_gap` | The gap before that block; 0 at the start of a chain and where a block goes on |
 | `aligned` | Aligned bases in the row |
 | `continues` | Whether the last block goes on in the next row of the chain |
-| `id`, `score`, `t_size`, `t_strand`, `q_name`, `q_size`, `q_strand` | As in the header of the chain |
-| `chain_t_start`, `chain_t_end`, `chain_q_start`, `chain_q_end` | The span of the whole chain |
-| `size`, `dt`, `dq` | The blocks as in a chain file: lists of their sizes and of the gaps behind them |
+| `id`, `score`, `r_size`, `r_strand`, `q_name`, `q_size`, `q_strand` | As in the header of the chain |
+| `chain_r_start`, `chain_r_end`, `chain_q_start`, `chain_q_end` | The span of the whole chain |
+| `size`, `dr`, `dq` | The blocks as in a chain file: lists of their sizes and of the gaps behind them |
 
-Positions are as in chain files, those of the query on the strand of the chain. A tile inside a gap has a row without blocks; its `t_start` is where the next block begins, in a later tile. Comment lines, the version of the format and checksums of all columns are in the metadata of the file. `chaintools` reads only tables that it wrote itself: one that is damaged, or that another program has written again, is an error.
+Positions are as in chain files, those of the query on the strand of the chain. A tile inside a gap has a row without blocks; its `r_start` is where the next block begins, in a later tile. Comment lines, the version of the format and checksums of all columns are in the metadata of the file. `chaintools` reads only tables that it wrote itself: one that is damaged, or that another program has written again, is an error.
 
 A table is a little smaller than the chain file with gzip: 1.83 GB for 38 sets of human that take 1.99 GB as `.chain.gz` and 6.48 GB as text. A set with 218 MB of `.chain.gz` is converted in 2.3 seconds on 16 threads.
 

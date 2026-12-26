@@ -70,9 +70,9 @@ fn chains(seed: u64) -> String {
             1 => 0,
             _ => dice.below(*size - 1),
         };
-        let (mut t, mut q, mut blocks) = (start, 0, Vec::new());
+        let (mut r, mut q, mut blocks) = (start, 0, Vec::new());
         loop {
-            let left = size - t;
+            let left = size - r;
             let bases = match dice.below(40) {
                 0 => dice.below(3 * TILE),
                 1 if !blocks.is_empty() => 0,
@@ -80,36 +80,36 @@ fn chains(seed: u64) -> String {
                 _ => 1 + dice.below(200),
             };
             let bases = bases.min(left).max(u32::from(blocks.is_empty()));
-            let (dt, dq) = match dice.below(30) {
+            let (dr, dq) = match dice.below(30) {
                 0 => (dice.below(4 * TILE), dice.below(5000)),
                 1 => (0, 0),
                 2..=9 => (0, 1 + dice.below(90)),
                 _ => (1 + dice.below(400), dice.below(3) * dice.below(300)),
             };
-            t += bases;
+            r += bases;
             q += bases;
-            if dt >= size - t || dice.below(25) == 0 {
-                blocks.push(format!("{}", bases.max(1).min(bases + (size - t))));
-                let more = bases.max(1).min(bases + (size - t)) - bases;
-                (t, q) = (t + more, q + more);
+            if dr >= size - r || dice.below(25) == 0 {
+                blocks.push(format!("{}", bases.max(1).min(bases + (size - r))));
+                let more = bases.max(1).min(bases + (size - r)) - bases;
+                (r, q) = (r + more, q + more);
                 if more == 0 && bases == 0 {
                     // A chain never ends with an empty block at the very end.
                     blocks.pop();
                     let last = blocks.pop().unwrap();
                     let numbers: Vec<u32> = last.split('\t').map(|n| n.parse().unwrap()).collect();
-                    (t, q) = (t - numbers[1], q - numbers[2]);
+                    (r, q) = (r - numbers[1], q - numbers[2]);
                     blocks.push(numbers[0].to_string());
                 }
                 break;
             }
-            blocks.push(format!("{bases}\t{dt}\t{dq}"));
-            (t, q) = (t + dt, q + dq);
+            blocks.push(format!("{bases}\t{dr}\t{dq}"));
+            (r, q) = (r + dr, q + dq);
         }
         let (strand, q_first, q_size) = (["+", "-"][n % 2], dice.below(999), q + 2000);
         let score = i64::from(dice.below(1000)) * 5_000_000_000 - 9;
         writeln!(
             text,
-            "chain {score} {name} {size} + {start} {t} q|{}.1 {q_size} {strand} {q_first} {} {}",
+            "chain {score} {name} {size} + {start} {r} q|{}.1 {q_size} {strand} {q_first} {} {}",
             n % 3,
             q_first + q,
             n % 200 + 1
@@ -126,7 +126,7 @@ fn chains(seed: u64) -> String {
 
 /// An aligned stretch: start and end, and the start on the plus strand of the query.
 struct Block {
-    t: (u32, u32),
+    r: (u32, u32),
     q: u32,
 }
 
@@ -144,7 +144,7 @@ impl Chain<'_> {
 /// The chains of a text, block by block.
 fn read(text: &str) -> Vec<Chain<'_>> {
     let mut chains: Vec<Chain> = Vec::new();
-    let (mut t, mut q) = (0, 0);
+    let (mut r, mut q) = (0, 0);
     for line in text
         .lines()
         .filter(|line| !line.starts_with('#') && !line.is_empty())
@@ -154,7 +154,7 @@ fn read(text: &str) -> Vec<Chain<'_>> {
                 header: line.split(' ').collect(),
                 blocks: Vec::new(),
             };
-            (t, q) = (chain.number(5), chain.number(10));
+            (r, q) = (chain.number(5), chain.number(10));
             chains.push(chain);
             continue;
         }
@@ -167,10 +167,10 @@ fn read(text: &str) -> Vec<Chain<'_>> {
             q
         };
         chain.blocks.push(Block {
-            t: (t, t + numbers[0]),
+            r: (r, r + numbers[0]),
             q: plus,
         });
-        t += numbers.iter().take(2).sum::<u32>();
+        r += numbers.iter().take(2).sum::<u32>();
         q += numbers[0] + numbers.get(2).unwrap_or(&0);
     }
     chains
@@ -193,12 +193,12 @@ fn answer(
         }
         let mut cut: Vec<(u32, u32, u32)> = Vec::new();
         for block in &chain.blocks {
-            let (a, b) = (block.t.0.max(*start), block.t.1.min(*end));
+            let (a, b) = (block.r.0.max(*start), block.r.1.min(*end));
             if a < b {
                 let q = if chain.header[9] == "-" {
-                    block.q + block.t.1 - b
+                    block.q + block.r.1 - b
                 } else {
-                    block.q + a - block.t.0
+                    block.q + a - block.r.0
                 };
                 covered[(a - start) as usize..(b - start) as usize].fill(true);
                 cut.push((a, b, q));
@@ -212,9 +212,9 @@ fn answer(
             )
         } else {
             // Between the last block that ends before the place and the next behind it.
-            let before = chain.blocks.iter().rfind(|b| b.t.1 <= *start).unwrap();
-            let behind = chain.blocks.iter().find(|b| b.t.0 >= *end).unwrap();
-            let size = |b: &Block| b.t.1 - b.t.0;
+            let before = chain.blocks.iter().rfind(|b| b.r.1 <= *start).unwrap();
+            let behind = chain.blocks.iter().find(|b| b.r.0 >= *end).unwrap();
+            let size = |b: &Block| b.r.1 - b.r.0;
             if chain.header[9] == "-" {
                 (behind.q + size(behind), before.q)
             } else {
@@ -263,7 +263,7 @@ fn rows_are_as_documented(path: &Path, chains: &[Chain]) {
     for group in table.groups() {
         let all = group.all();
         let number = |column| group.numbers(column, &all).unwrap();
-        let places = [Column::TStart, Column::QStart, Column::TGap, Column::QGap].map(number);
+        let places = [Column::RStart, Column::QStart, Column::RGap, Column::QGap].map(number);
         let (chain, tile, goes_on) = (
             number(Column::Chain),
             group.tiles(&all).unwrap(),
@@ -289,21 +289,21 @@ fn rows_are_as_documented(path: &Path, chains: &[Chain]) {
     assert!(rows.chunk_by(|a, b| a.0 == b.0).count() == chains.len());
     for (rows, chain) in rows.chunk_by(|a, b| a.0 == b.0).zip(chains) {
         // The end of the last block, and the gap that follows it.
-        let (mut t, mut q) = (i64::from(chain.number(5)), i64::from(chain.number(10)));
+        let (mut r, mut q) = (i64::from(chain.number(5)), i64::from(chain.number(10)));
         let mut gap = (0, 0);
-        for (n, (_, tile, [t_start, q_start, t_gap, q_gap], aligned, goes_on, blocks)) in
+        for (n, (_, tile, [r_start, q_start, r_gap, q_gap], aligned, goes_on, blocks)) in
             rows.iter().enumerate()
         {
             assert!(*tile == rows[0].1 + n as i32);
-            assert!((*t_start, *q_start, *t_gap, *q_gap) == (t + gap.0, q + gap.1, gap.0, gap.1));
+            assert!((*r_start, *q_start, *r_gap, *q_gap) == (r + gap.0, q + gap.1, gap.0, gap.1));
             assert!(blocks.iter().map(|b| b.0 as i32).sum::<i32>() == *aligned);
-            for (size, dt, dq) in blocks {
-                (t, q) = (t + gap.0 + i64::from(*size), q + gap.1 + i64::from(*size));
-                gap = (i64::from(*dt), i64::from(*dq));
+            for (size, dr, dq) in blocks {
+                (r, q) = (r + gap.0 + i64::from(*size), q + gap.1 + i64::from(*size));
+                gap = (i64::from(*dr), i64::from(*dq));
             }
-            assert!(!goes_on || gap == (0, 0) && t == (i64::from(*tile) + 1) * i64::from(TILE));
+            assert!(!goes_on || gap == (0, 0) && r == (i64::from(*tile) + 1) * i64::from(TILE));
         }
-        assert!((t, gap) == (i64::from(chain.number(6)), (0, 0)));
+        assert!((r, gap) == (i64::from(chain.number(6)), (0, 0)));
     }
 }
 
@@ -436,7 +436,7 @@ fn tables_give_the_text_back_and_answer_like_it() {
         assert!(
             found
                 .remove(0)
-                .starts_with("#t_name\tt_start\tt_end\tname\t")
+                .starts_with("#r_name\tr_start\tr_end\tname\t")
         );
         found
     };
@@ -500,7 +500,7 @@ fn tables_give_the_text_back_and_answer_like_it() {
                 .filter(|c| c.header[2] == name)
                 .flat_map(|c| &c.blocks)
             {
-                covered[block.t.0 as usize..block.t.1 as usize].fill(true);
+                covered[block.r.0 as usize..block.r.1 as usize].fill(true);
             }
             sum.iter_mut()
                 .zip(covered)
@@ -543,11 +543,11 @@ fn tables_give_the_text_back_and_answer_like_it() {
 
     #[cfg(feature = "sql")]
     {
-        let sql = "SELECT t_name, t_start, t_end, 'p0', species, q_name, q_start, q_end, q_strand, id, score \
-                   FROM blocks_at('chr1', 0, 1179653) ORDER BY species, chain, t_start";
+        let sql = "SELECT r_name, r_start, r_end, 'p0', species, q_name, q_start, q_end, q_strand, id, score \
+                   FROM blocks_at('chr1', 0, 1179653) ORDER BY species, chain, r_start";
         fs::write(dir.0.join("question.sql"), sql).unwrap();
         let mut found = lines(dir.done("sql -s store --memory 2GB", Some("question.sql")));
-        assert!(found.remove(0).starts_with("t_name\tt_start\tt_end\t"));
+        assert!(found.remove(0).starts_with("r_name\tr_start\tr_end\t"));
         let mut found = joined(found);
         found.sort();
         let whole: Vec<String> = blocks

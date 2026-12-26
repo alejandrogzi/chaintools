@@ -15,18 +15,18 @@
 //!
 //! | column | what it is |
 //! |---|---|
-//! | `t_name`, `tile` | sequence of the reference, and number of the tile: position / 131072 |
+//! | `r_name`, `tile` | sequence of the reference, and number of the tile: position / 131072 |
 //! | `chain` | number of the chain in its file, from 0 |
-//! | `t_start`, `q_start` | where the first block of the row begins |
-//! | `t_gap`, `q_gap` | the gap before that block; 0 at the start of a chain and where a block goes on |
+//! | `r_start`, `q_start` | where the first block of the row begins |
+//! | `r_gap`, `q_gap` | the gap before that block; 0 at the start of a chain and where a block goes on |
 //! | `aligned` | aligned bases in the row |
 //! | `continues` | whether the last block goes on in the next row of the chain |
-//! | `id`, `score`, `t_size`, `t_strand`, `q_name`, `q_size`, `q_strand` | as in the header of the chain |
-//! | `chain_t_start`, `chain_t_end`, `chain_q_start`, `chain_q_end` | the span of the whole chain |
-//! | `size`, `dt`, `dq` | the blocks as in a chain file: lists of sizes and of the gaps behind them |
+//! | `id`, `score`, `r_size`, `r_strand`, `q_name`, `q_size`, `q_strand` | as in the header of the chain |
+//! | `chain_r_start`, `chain_r_end`, `chain_q_start`, `chain_q_end` | the span of the whole chain |
+//! | `size`, `dr`, `dq` | the blocks as in a chain file: lists of sizes and of the gaps behind them |
 //!
-//! A tile that lies in a gap of a chain has a row without blocks. `t_start` is then
-//! where the next block begins, in a later tile, and `t_gap` and `q_gap` tell the
+//! A tile that lies in a gap of a chain has a row without blocks. `r_start` is then
+//! where the next block begins, in a later tile, and `r_gap` and `q_gap` tell the
 //! whole gap. Places are as in chain files: from 0, the end not included, and those
 //! of the query on the strand of the chain.
 //!
@@ -62,28 +62,28 @@ const COMMENTS_KEY: &str = "chaintools.comments";
 const SUMS_KEY: &str = "chaintools.crc32";
 
 const SCHEMA: &str = "message chains {
-  required binary t_name (STRING);
+  required binary r_name (STRING);
   required int32 tile;
   required int64 chain;
-  required int64 t_start;
+  required int64 r_start;
   required int64 q_start;
-  required int64 t_gap;
+  required int64 r_gap;
   required int64 q_gap;
   required int32 aligned;
   required boolean continues;
   required int64 id;
   required int64 score;
-  required int64 t_size;
-  required binary t_strand (STRING);
-  required int64 chain_t_start;
-  required int64 chain_t_end;
+  required int64 r_size;
+  required binary r_strand (STRING);
+  required int64 chain_r_start;
+  required int64 chain_r_end;
   required binary q_name (STRING);
   required int64 q_size;
   required binary q_strand (STRING);
   required int64 chain_q_start;
   required int64 chain_q_end;
   required group size (LIST) { repeated group list { required int32 element (INTEGER(32,false)); } }
-  required group dt (LIST) { repeated group list { required int32 element (INTEGER(32,false)); } }
+  required group dr (LIST) { repeated group list { required int32 element (INTEGER(32,false)); } }
   required group dq (LIST) { repeated group list { required int32 element (INTEGER(32,false)); } }
 }";
 

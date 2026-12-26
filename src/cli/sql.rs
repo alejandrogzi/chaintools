@@ -177,27 +177,27 @@ fn open(store: &Store, memory: Option<&str>) -> duckdb::Result<Connection> {
          SET autoinstall_known_extensions = false;
          CREATE VIEW tiles AS {};
          CREATE VIEW chains AS
-           SELECT species, chain, id, score, t_name, t_size, t_strand,
-             chain_t_start AS t_start, chain_t_end AS t_end, q_name, q_size, q_strand,
+           SELECT species, chain, id, score, r_name, r_size, r_strand,
+             chain_r_start AS r_start, chain_r_end AS r_end, q_name, q_size, q_strand,
              if(q_strand = '-', q_size - chain_q_end, chain_q_start) AS q_start,
              if(q_strand = '-', q_size - chain_q_start, chain_q_end) AS q_end
-           FROM tiles WHERE tile = chain_t_start >> 17;
+           FROM tiles WHERE tile = chain_r_start >> 17;
          CREATE VIEW blocks AS
-           SELECT species, chain, id, score, t_name, tile, t AS t_start, t + bases AS t_end,
+           SELECT species, chain, id, score, r_name, tile, r AS r_start, r + bases AS r_end,
              q_name, q_strand,
              if(q_strand = '-', q_size - q - bases, q) AS q_start,
              if(q_strand = '-', q_size - q, q + bases) AS q_end
            FROM (
-             SELECT species, chain, id, score, t_name, tile, q_name, q_size, q_strand,
-               unnest(block_starts(t_start, size, dt)) AS t,
+             SELECT species, chain, id, score, r_name, tile, q_name, q_size, q_strand,
+               unnest(block_starts(r_start, size, dr)) AS r,
                unnest(block_starts(q_start, size, dq)) AS q,
                unnest(size)::BIGINT AS bases
              FROM tiles WHERE aligned > 0)
            WHERE bases > 0;
          CREATE MACRO blocks_at(name, first, last) AS TABLE
-           SELECT * FROM blocks WHERE t_name = name
+           SELECT * FROM blocks WHERE r_name = name
              AND tile BETWEEN first >> 17 AND (last - 1) >> 17
-             AND t_start < last AND t_end > first;",
+             AND r_start < last AND r_end > first;",
         threads(),
         tiles.join(" UNION ALL ")
     ))?;

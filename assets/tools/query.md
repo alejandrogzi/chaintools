@@ -64,7 +64,7 @@ All positions in the output count from 0 and exclude the end, as in BED. The fir
 | `state` | `aligned`: a chain aligns bases of the place. `gap`: a chain passes it without aligning any, so the query has something else or nothing there. `none`: no chain |
 | `aligned` | Bases aligned by the chain of this line |
 | `covered` | Bases aligned by any chain |
-| `chains` | How many chains align bases of it |
+| `chains` | How many chains align bases of it. The line is about the best of them; `--all` gives each a line of its own |
 | `id`, `score` | Of the chain |
 | `q_name`, `q_start`, `q_end`, `q_strand` | From the first to the last aligned base in the query, on its plus strand. For `gap` what the query has in the gap |
 

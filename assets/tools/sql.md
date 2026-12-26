@@ -56,20 +56,20 @@ The result of the last statement is written, with the names of the columns in th
 
 | Name | A row is |
 |:---|:---|
-| `chains` | A chain: `species`, `chain` (its number in the file), `id`, `score`, `t_name`, `t_size`, `t_strand`, `t_start`, `t_end`, `q_name`, `q_size`, `q_strand`, `q_start`, `q_end` |
-| `blocks` | An aligned block with its positions on both sides: `species`, `chain`, `id`, `score`, `t_name`, `tile`, `t_start`, `t_end`, `q_name`, `q_strand`, `q_start`, `q_end` |
+| `chains` | A chain: `species`, `chain` (its number in the file), `id`, `score`, `r_name`, `r_size`, `r_strand`, `r_start`, `r_end`, `q_name`, `q_size`, `q_strand`, `q_start`, `q_end` |
+| `blocks` | An aligned block with its positions on both sides: `species`, `chain`, `id`, `score`, `r_name`, `tile`, `r_start`, `r_end`, `q_name`, `q_strand`, `q_start`, `q_end` |
 | `blocks_at(name, start, end)` | Those blocks that overlap a place, found without reading the rest |
 | `tiles` | The [table](convert.md#table) itself |
 
 Positions count from 0 and exclude the end, and those of the query are on its plus strand, also in `chains`. `id` need not be unique in a file, `chain` is. A block that crosses a multiple of 131,072 on the reference is two rows of `blocks`; blocks of 0 bases are left out.
 
-A condition on `t_name`, or on `tile` (position / 131072), skips the other parts of the files.
+A condition on `r_name`, or on `tile` (position / 131072), skips the other parts of the files.
 
 ## Examples
 
 ```sql
 -- The bases of each species that chains with a score over a million align
-SELECT species, sum(t_end - t_start) AS bases FROM blocks WHERE score > 1000000 GROUP BY species;
+SELECT species, sum(r_end - r_start) AS bases FROM blocks WHERE score > 1000000 GROUP BY species;
 
 -- Where an exon of human is in every genome
 SELECT species, q_name, min(q_start), max(q_end), q_strand, score
@@ -77,8 +77,8 @@ FROM blocks_at('chr17', 7673534, 7673608) GROUP BY ALL ORDER BY species, score D
 
 -- How many species have anything in each kb of chr21
 SELECT kb, count(DISTINCT species) AS species
-FROM (SELECT species, unnest(range(t_start // 1000, (t_end - 1) // 1000 + 1)) AS kb
-      FROM blocks WHERE t_name = 'chr21')
+FROM (SELECT species, unnest(range(r_start // 1000, (r_end - 1) // 1000 + 1)) AS kb
+      FROM blocks WHERE r_name = 'chr21')
 GROUP BY kb ORDER BY kb;
 ```
 
