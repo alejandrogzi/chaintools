@@ -594,7 +594,7 @@ const TWOBIT_READ_BUFFER: usize = 1 << 20;
 const TWOBIT_DNA_CHUNK: usize = 1 << 16;
 
 /// Four bases per packed byte, most significant pair first (T=0, C=1, A=2, G=3).
-const TWOBIT_QUADS: [[u8; 4]; 256] = twobit_quads();
+pub(super) const TWOBIT_QUADS: [[u8; 4]; 256] = twobit_quads();
 
 const fn twobit_quads() -> [[u8; 4]; 256] {
     const NUC: &[u8; 4] = b"TCAG";
