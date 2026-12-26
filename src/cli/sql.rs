@@ -149,17 +149,23 @@ fn ask<R: BufRead, W: Write>(
             })?;
             rows
         } else {
-            let rows = asked.answer(question, |rows| {
-                encoding.write_to(output, stdout, |out| write_rows(rows, out))
-            });
-            between();
-            if let Some(table) = tables().find(|table| !table.is_unchanged()) {
-                return Err(CliError::Message(format!(
+            let unchanged = || match tables().find(|table| !table.is_unchanged()) {
+                None => Ok(()),
+                Some(table) => Err(CliError::Message(format!(
                     "{} was written to while it was asked, so the answer can be wrong. A table \
                      has to be replaced as a whole, as `chaintools convert` does",
                     table.path().display()
-                )));
-            }
+                ))),
+            };
+            let rows = asked.answer(question, |rows| {
+                encoding.write_to(output, stdout, |out| {
+                    let rows = write_rows(rows, out)?;
+                    // Before the end of a compressed file, which then does not look whole.
+                    unchanged().map(|()| rows)
+                })
+            });
+            between();
+            unchanged()?;
             rows?
         };
         super::log_summary("sql", &[("rows", rows)]);
@@ -611,6 +617,23 @@ mod tests {
                 assert!(written.unwrap_err().contains("a.parquet was written to"));
                 assert_eq!(times, 2);
             }
+
+            // And what is written by then does not look like a whole file.
+            let packed = dir.join("answer.tsv.gz");
+            let whole = |change: &dyn Fn(u32)| {
+                put(&path, 3);
+                let (store, output) = (path.to_string_lossy(), packed.to_string_lossy());
+                let args = ["sql", "-s", &store, "-o", &output, "FROM chains"];
+                let args = Command::try_parse_from(args).unwrap().args;
+                let mut change = Some(change);
+                let between = || change.take().into_iter().for_each(|change| change(1));
+                let done = super::ask(args, &mut io::empty(), &mut io::sink(), descriptor, between);
+                let text = chaintools::io::storage::open_text(&packed, 1);
+                let read = text.and_then(|(_, mut text)| Ok(io::copy(&mut text, &mut io::sink())?));
+                (done.is_ok(), read.is_ok())
+            };
+            assert_eq!(whole(&|_| ()), (true, true));
+            assert_eq!(whole(&write), (false, false));
         }
 
         // Messages have the names of the tables, not the numbers of open files.
