@@ -101,3 +101,5 @@ A table knows only the sequences that its chains are on, so it cannot tell `chrY
 ## Speed
 
 For 203,064 exons of human in 38 sets of chains (6.5 GB of text) it takes 5 seconds on 16 threads, and 0.04 seconds for one exon.
+
+Of each table only its footer and the rows around the places are read: three reads for one place, whatever the size of the genome. If the store is on a slow shared disk, more `--threads` than there are cores help, since most of the time is waiting. Each table is open until the answer is there, so the limit of open files (`ulimit -n`) has to be larger than the number of species.
