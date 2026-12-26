@@ -18,7 +18,7 @@ use chaintools::table::{
     Layer, NetInfo, NetLayerReader, Part, Place, Places, Store, Table, TableReader, Writer,
     layer_file, read_net_info,
 };
-use chaintools::{Block, ChainError, OwnedChain, Strand, StreamItem, StreamingReader};
+use chaintools::{Block, ChainError, OwnedChain, Strand, StreamItem, StreamingReader, cut_chain};
 use common::Dir;
 
 const GENOMES: &str = "-r r.2bit -q q.2bit";
@@ -474,13 +474,28 @@ fn places_cut_chains_over_tiles_the_same_in_files_and_tables() {
             }
         }
         assert!(found == wanted, "{region}");
+        // From the library, block for block: one that lies in two tiles is one again.
         let parts = reader.chains(at).unwrap();
-        let parts: Vec<_> = parts
-            .iter()
-            .flat_map(|part| pairs(part).map(|(r, q)| (part.id, r, q)))
-            .collect();
-        assert!(parts == wanted, "{region}");
+        let there = parts.iter();
+        let there = there.flat_map(|part| pairs(part).map(|(r, q)| (part.id, r, q)));
+        assert!(there.eq(wanted), "{region}");
+        let some = all.iter().filter(|chain| chain.reference_name == at.name);
+        let cut = some.filter_map(|chain| cut_chain(chain, at.start..at.end));
+        let cut: Vec<OwnedChain> = cut.collect();
+        assert_eq!(format!("{parts:?}"), format!("{cut:?}"), "{region}");
     }
+
+    // Places that touch are one place, so nothing is cut between them.
+    let run = |bed: &str| {
+        fs::write(dir.0.join("places.bed"), bed).unwrap();
+        let args = "convert --to maf --bed places.bed -r r.fa -q q.fa -c";
+        let text = dir.done(&format!("{args} in.parquet"), None);
+        assert!(text == dir.done(&format!("{args} in.chain"), None));
+        text
+    };
+    let whole = run("chr1\t130000\t140000\n");
+    assert!(whole == run("chr1\t131072\t140000\nchr1\t130000\t131072\n"));
+    assert!(whole != run("chr1\t131073\t140000\nchr1\t130000\t131072\n"));
 
     // Many places at once are joined, and come in the order of the reference.
     let bed: String = places
@@ -753,6 +768,18 @@ fn a_changed_byte_is_an_error_or_changes_nothing() {
         for end in 0..good.len() {
             fs::write(&bad, &good[..end]).unwrap();
             assert!(all_of(&bad).is_err(), "{layer}: cut at {end}");
+        }
+        // DuckDB knows no checksums, so `sql` has to look at them before it asks.
+        #[cfg(feature = "sql")]
+        if layer == Layer::Net {
+            fs::write(dir.0.join("question.sql"), "SELECT count(*) FROM chains").unwrap();
+            dir.done("sql --layer net -s good.parquet", Some("question.sql"));
+            for at in (4..good.len()).step_by(good.len() / 20) {
+                other[at] ^= 1;
+                fs::write(&bad, &other).unwrap();
+                other[at] = good[at];
+                dir.error("sql --layer net -s bad.parquet", Some("question.sql"));
+            }
         }
     }
 }
