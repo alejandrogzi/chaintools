@@ -45,7 +45,13 @@
 cargo install chaintools --features cli,gzip,zstd,bam,table
 ```
 
-With `sql` added to the features, `chaintools sql` asks tables of chains in SQL. This builds [DuckDB](https://duckdb.org), which takes several minutes and a C++ compiler, so `--all-features` does too.
+To ask [tables of chains](#chains-as-a-table) in SQL, add the feature `sql`:
+
+```bash
+cargo install chaintools --features cli,gzip,zstd,bam,table,sql
+```
+
+This builds [DuckDB](https://duckdb.org), which takes several minutes and a C++ compiler, so `--all-features` does too.
 
 ### Docker
 ```bash
@@ -66,6 +72,101 @@ chaintools = { version = "0.0.15", features = ["mmap", "gzip", "zstd", "parallel
 ```
 
 The features `gzip`, `zstd` and `table` build C libraries (libdeflate, zstd) and need a C compiler.
+
+## Chains as a table
+
+A chain file has to be read from its start to find anything in it. `chaintools` also writes chains as [Parquet](https://parquet.apache.org) tables. There it finds any place in milliseconds, in many species at once, and answers questions in SQL.
+
+### 1. Make the tables
+
+One folder holds a table for each species, all against the same reference. Here human (hg38) against mouse and chicken, with files of UCSC:
+
+```bash
+curl -O https://hgdownload.soe.ucsc.edu/goldenPath/hg38/liftOver/hg38ToMm39.over.chain.gz
+curl -O https://hgdownload.soe.ucsc.edu/goldenPath/hg38/liftOver/hg38ToGalGal6.over.chain.gz
+
+chaintools convert --to table --species mm39 -c hg38ToMm39.over.chain.gz -o store
+chaintools convert --to table --species galGal6 -c hg38ToGalGal6.over.chain.gz -o store
+```
+
+Nothing is lost: `chaintools convert --to chain --species mm39 --chain store` gives the chain file back.
+
+### 2. Look up a place, without SQL
+
+Where is exon 9 of human TP53 in each genome?
+
+```bash
+chaintools query --store store --region chr17:7,673,535-7,673,608
+```
+```text
+#r_name  r_start  r_end    name  species  state    aligned  covered  chains  id     score      q_name  q_start   q_end     q_strand
+chr17    7673534  7673608  .     galGal6  aligned  74       74       1       47030  32017      chr21   952466    952588    +
+chr17    7673534  7673608  .     mm39     aligned  74       74       1       52     119233748  chr11   69480614  69480688  -
+```
+
+A BED file with many places works too (`--bed exons.bed`), and `chaintools depth` counts the species at each base.
+
+### 3. Ask in SQL
+
+`chaintools sql` has three views on the tables. The two that you need most:
+
+| View | A row is | Columns |
+|:---|:---|:---|
+| `chains` | a chain | `species`, `chain`, `id`, `score`, `r_name`, `r_size`, `r_strand`, `r_start`, `r_end`, `q_name`, `q_size`, `q_strand`, `q_start`, `q_end` |
+| `blocks` | an aligned block without gaps | `species`, `chain`, `id`, `score`, `r_name`, `tile`, `r_start`, `r_end`, `q_name`, `q_strand`, `q_start`, `q_end` |
+
+`r_` is the reference (human here) and `q_` the query. Positions count from 0 and exclude the end, as in BED.
+
+**How many chains does each species have?**
+
+```bash
+chaintools sql --store store "SELECT species, count(*) AS chains, max(score) AS best FROM chains GROUP BY species ORDER BY species"
+```
+```text
+species  chains  best
+galGal6  63058   58750437
+mm39     80845   619353053
+```
+
+**Which are the best chains of mouse?**
+
+```bash
+chaintools sql --store store "SELECT id, score, r_name, r_start, r_end, q_name, q_start, q_end
+                              FROM chains WHERE species = 'mm39' ORDER BY score DESC LIMIT 3"
+```
+```text
+id  score      r_name  r_start    r_end      q_name  q_start    q_end
+1   619353053  chr14   24687985   105865965  chr12   44683557   113394468
+2   500480981  chr2    139694026  187530602  chr2    39942065   84298628
+3   478785038  chr1    930892     58547094   chr4    103170678  156344255
+```
+
+**How much of human chr21 does each species align?**
+
+```bash
+chaintools sql --store store "SELECT species, sum(r_end - r_start) AS aligned_bases
+                              FROM blocks WHERE r_name = 'chr21' GROUP BY species ORDER BY aligned_bases DESC"
+```
+```text
+species  aligned_bases
+mm39     9920150
+galGal6  1786563
+```
+
+**Which blocks lie at a place?** `blocks_at(name, start, end)` finds them without reading the rest:
+
+```bash
+chaintools sql --store store "SELECT species, r_start, r_end, q_name, q_strand, q_start, q_end
+                              FROM blocks_at('chr17', 7673534, 7673608) WHERE species = 'mm39'"
+```
+```text
+species  r_start  r_end    q_name  q_strand  q_start   q_end
+mm39     7673519  7673630  chr11   -         69480592  69480703
+```
+
+The output has tabs between the columns; `-o result.tsv.gz` writes it to a file. The [guide to `sql`](https://github.com/alejandrogzi/chaintools/blob/master/assets/tools/sql.md) shows how a chain becomes rows, with more questions to copy.
+
+`sql` is an extra feature, because it builds [DuckDB](https://duckdb.org) into the program: see the installation above. All else here works with the usual build.
 
 ## Benchmarks
 
