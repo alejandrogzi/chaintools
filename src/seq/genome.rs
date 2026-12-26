@@ -333,8 +333,10 @@ impl TwoBit {
         out.reserve(4 * packed.len());
         let (first, rest) = packed.split_first().expect("the window is not empty");
         out.extend_from_slice(&TWOBIT_QUADS[usize::from(*first)][start % 4..]);
-        for &byte in rest {
-            out.extend_from_slice(&TWOBIT_QUADS[usize::from(byte)]);
+        let whole = out.len();
+        out.resize(whole + 4 * rest.len(), 0);
+        for (four, &byte) in out[whole..].chunks_exact_mut(4).zip(rest) {
+            four.copy_from_slice(&TWOBIT_QUADS[usize::from(byte)]);
         }
         out.truncate(end - start);
 
@@ -351,22 +353,26 @@ impl TwoBit {
         change: impl Fn(&mut [u8]),
     ) -> Result<(), String> {
         let (from, to) = (u64::from(range.start), u64::from(range.end));
-        // The first block that ends after the start of the window.
+        // The blocks that start after the window does, and the one before them, which
+        // can reach into it. Only the list of the starts is searched.
         let (mut low, mut high) = (0, blocks.count);
         while low < high {
             let middle = low.midpoint(high);
-            if self.block(blocks, middle)?.1 <= from {
+            if self.u32(blocks.at + 4 * middle)? <= range.start {
                 low = middle + 1;
             } else {
                 high = middle;
             }
         }
-        for n in low..blocks.count {
+        for n in low.saturating_sub(1)..blocks.count {
             let (start, end) = self.block(blocks, n)?;
             if start >= to {
                 break;
             }
-            change(&mut bases[(start.max(from) - from) as usize..(end.min(to) - from) as usize]);
+            let (start, end) = (start.max(from), end.min(to));
+            if start < end {
+                change(&mut bases[(start - from) as usize..(end - from) as usize]);
+            }
         }
         Ok(())
     }

@@ -407,8 +407,12 @@ impl<'a> Aligned<'a> {
     /// Writes the two rows of the alignment, with `-` in the gaps. The buffers
     /// are emptied first.
     pub fn rows(&self, reference_row: &mut Vec<u8>, query_row: &mut Vec<u8>) {
-        reference_row.clear();
-        query_row.clear();
+        let pairs: usize = self.blocks.iter().map(|block| block.size as usize).sum();
+        let columns = self.reference.len() + self.query.len() - pairs;
+        for row in [&mut *reference_row, &mut *query_row] {
+            row.clear();
+            row.reserve(columns);
+        }
         self.steps(|step| {
             let (reference, query) = match step {
                 Step::Pairs(reference, query) => (reference, query),
@@ -418,7 +422,7 @@ impl<'a> Aligned<'a> {
             let width = reference.len().max(query.len());
             for (row, bases) in [(&mut *reference_row, reference), (&mut *query_row, query)] {
                 row.extend_from_slice(bases);
-                row.extend(std::iter::repeat_n(b'-', width - bases.len()));
+                row.resize(row.len() + width - bases.len(), b'-');
             }
         });
     }
