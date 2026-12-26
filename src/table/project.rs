@@ -27,7 +27,8 @@ pub const DELETION: u8 = b'-';
 pub const UNALIGNED: u8 = b'=';
 /// The base is in no fill of the net: the species may not have it, or it was not found.
 /// A sequence that the table does not have is all like this, and what lies beyond the
-/// end of a sequence.
+/// end of a sequence; but both are errors if the reference has a row, see
+/// [`Projector::with_reference`].
 pub const ABSENT: u8 = b'.';
 
 /// Which bytes of a [`ProjectedWindow`] lie next to each other.
@@ -134,6 +135,8 @@ struct Species<'a> {
 /// What is found out once about a sequence of the reference.
 #[derive(Default)]
 struct Sequence {
+    /// Its size, and the chain that says so.
+    size: Option<(u32, u64)>,
     /// The groups with rows of it, and the tiles of these rows.
     groups: Vec<(usize, Range<u32>)>,
     /// Sorted, and none overlaps another.
@@ -180,6 +183,9 @@ impl<'a> Projector<'a> {
     }
 
     /// Makes the reference itself the first row, before those of the species.
+    ///
+    /// A window has to lie in it then, and its sequences must have the sizes that they
+    /// have in the tables: if not, it is another assembly, and that is an error.
     pub fn with_reference(mut self, genome: &'a Genome) -> Self {
         self.reference = Some(genome);
         self
@@ -219,7 +225,9 @@ impl<'a> Projector<'a> {
         pieces.into_par_iter().try_for_each_init(
             Vec::new,
             |bases, (row, start, piece)| match row.checked_sub(first) {
-                Some(species) => self.species[species].paint(&place.name, start, piece, bases),
+                Some(species) => {
+                    self.species[species].paint(self.reference, &place.name, start, piece, bases)
+                }
                 None => {
                     let genome = self.reference.expect("it has the first row");
                     genome.read(&place.name, start..start + piece.len() as u32, bases)?;
@@ -268,6 +276,7 @@ impl Species<'_> {
     /// `bases` is a buffer.
     fn paint(
         &self,
+        reference: Option<&Genome>,
         name: &[u8],
         start: u32,
         out: &mut [u8],
@@ -283,6 +292,9 @@ impl Species<'_> {
         // query, and size.
         let mut there: Vec<(usize, u32, u32)> = Vec::new();
         let sequence = self.sequence(name)?;
+        if let (Some(genome), Some((size, id))) = (reference, sequence.size) {
+            genome.expect_size(name, size, id)?;
+        }
         for (number, of_group) in &sequence.groups {
             if of_group.start >= tiles.end || of_group.end <= tiles.start {
                 continue;
@@ -363,6 +375,16 @@ impl Species<'_> {
             let these = rows.of(name, &(0..u32::MAX));
             if these.is_empty() {
                 continue;
+            }
+            if sequence.size.is_none() {
+                let first = these.start..these.start + 1;
+                let size = group.numbers(Column::RSize, std::slice::from_ref(&first))?;
+                sequence.size = Some((size[0] as u32, rows.id[first.start] as u64));
+            }
+            let strands = group.text(Column::RStrand, std::slice::from_ref(&these))?;
+            if strands.iter().any(|strand| strand.data() == b"-") {
+                let reason = "a chain has its reference on -, which no net has";
+                return Err(table_error(self.table.path(), reason));
             }
             let tiles = rows.tile[these.start] as u32..rows.tile[these.end - 1] as u32 + 1;
             sequence.groups.push((number, tiles));

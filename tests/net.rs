@@ -951,6 +951,8 @@ fn a_sequence_without_chains_is_no_error_and_a_wrong_name_is() {
         writeln!(fasta, ">{name}\n{}", "A".repeat(size)).unwrap();
         writeln!(sizes, "{name} {size}\r").unwrap();
     }
+    // Longer than any that can have chains.
+    writeln!(sizes, "long\t5000000000").unwrap();
     let write = |name: &str, text: &str| fs::write(dir.0.join(name), text).unwrap();
     write("r.fa", &fasta);
     write("r.sizes", &sizes);
@@ -1056,6 +1058,12 @@ fn a_sequence_without_chains_is_no_error_and_a_wrong_name_is() {
                 assert_eq!((code, text.as_str()), (1, ""), "{command} {options}");
                 assert!(said.contains("no sequence \"wrong\""), "{said}");
             }
+        }
+        if asks {
+            // Without the sizes it could be a place that is mistyped.
+            let (code, text, said) = run("--region HLA:01:01");
+            assert_eq!((code, text.as_str()), (1, ""), "{command}");
+            assert!(said.contains("With --reference-sizes"), "{said}");
         }
         for wrong in [
             "chr1:abc-def",
@@ -1171,8 +1179,15 @@ fn wrong_input_is_an_error() {
     let r_size: u32 = some[3].parse().unwrap();
     write("minus.chain", &with("-", r_size));
     write("shorter.chain", &with("+", r_size - 1));
+    fs::create_dir_all(dir.0.join("odd/sp=w")).unwrap();
+    let from = dir.0.join("store/sp=a/net_chains.parquet");
+    fs::copy(from, dir.0.join("odd/sp=w/chains.parquet")).unwrap();
     let table = "convert --to table --layer net --species b -o store";
     for (args, wanted) in [
+        (
+            "depth -s odd --species w".to_owned(),
+            "it is of the layer `net`",
+        ),
         (format!("{table} -c net.chain"), "--net-info"),
         (
             format!("{table} -c net.chain --net-info short.tsv"),

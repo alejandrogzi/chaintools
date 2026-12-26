@@ -597,6 +597,13 @@ mod tests {
             };
             assert_eq!(ask(by_name, &once), (answer(chains), 4), "{first}");
         }
+        // Not even an error is the last word while a table is replaced.
+        let broken = |time| match time {
+            1 => fs::write(&path, b"no table").unwrap(),
+            2 => replace(2),
+            _ => {}
+        };
+        assert_eq!(ask(by_name, &broken), (answer(1002), 4));
         let (always, times) = ask(by_name, &replace);
         assert!(always.unwrap_err().contains("was replaced each of the 5"));
         assert_eq!(times, 10);

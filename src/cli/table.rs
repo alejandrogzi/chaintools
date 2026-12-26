@@ -293,7 +293,13 @@ impl Named {
             .filter(is_wrong)
             .find(|n| whole.contains(**n))
         {
-            return Err(wrong_region(&String::from_utf8_lossy(name)));
+            let known = match reference {
+                Some(_) => "",
+                None => {
+                    ". With --reference-sizes a sequence can have a colon in its name and no chain"
+                }
+            };
+            return Err(wrong_region(&String::from_utf8_lossy(name), known));
         }
         if let (Some(name), Some((path, _))) = (unknown.first(), reference) {
             return Err(CliError::Message(format!(
@@ -385,9 +391,10 @@ fn no_chain_on(name: &[u8]) -> CliError {
     ))
 }
 
-fn wrong_region(region: &str) -> CliError {
+fn wrong_region(region: &str, more: &str) -> CliError {
     CliError::Message(format!(
-        "region {region:?}: it has to be like chr1:1001-2000, counted from 1, or the name of a sequence"
+        "region {region:?}: it has to be like chr1:1001-2000, counted from 1, or the name of a \
+         sequence{more}"
     ))
 }
 
@@ -408,7 +415,7 @@ fn span(region: &str) -> Result<Option<(Vec<u8>, u32, u32)>, CliError> {
         (Some(first), Some(last)) if !name.is_empty() && 0 < first && first <= last => {
             Ok(Some((name.as_bytes().to_vec(), first - 1, last)))
         }
-        _ => Err(wrong_region(region)),
+        _ => Err(wrong_region(region, "")),
     }
 }
 

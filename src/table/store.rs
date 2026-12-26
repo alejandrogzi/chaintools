@@ -43,6 +43,11 @@ pub fn layer_file(store: &Path, species: &str, layer: Layer) -> Result<PathBuf, 
     Ok(store.join(format!("{PREFIX}{species}")).join(layer.file()))
 }
 
+/// Whether there is no such file: also if what should be its folder is a file.
+fn is_not_there(error: &std::io::Error) -> bool {
+    matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+}
+
 fn no_species(path: &Path, layer: Layer, name: &str) -> ChainError {
     let with = match layer {
         Layer::Chains => "",
@@ -72,7 +77,7 @@ impl Store {
             .map(|(name, file)| {
                 let table = match File::open(&file) {
                     Ok(open) => Table::of_file(&file, open)?,
-                    Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+                    Err(error) if is_not_there(&error) => return Ok(None),
                     Err(error) => return Err(table_error(&file, error)),
                 };
                 if table.layer() != layer {

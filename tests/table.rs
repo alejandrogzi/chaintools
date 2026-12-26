@@ -372,6 +372,9 @@ fn tables_give_the_text_back_and_answer_like_it() {
 
     rows_are_as_documented(&dir.0.join("alone.parquet"), &read(&texts[0].1));
 
+    // A file beside the species is none of them.
+    fs::write(dir.0.join("store/sp=notes.txt"), "mm39 is from UCSC").unwrap();
+
     // The sizes of some sequences are those that all together have, also if only one
     // species has a chain there or a group of rows is on many of them.
     let store = Store::open(&dir.0.join("store"), None).unwrap();

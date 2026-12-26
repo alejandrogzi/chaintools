@@ -228,16 +228,27 @@ fn every_kind_of_gap_has_its_state() {
     let genome = Genome::from_sequences(genome.into_iter().collect());
     let table = &store.species[0].1;
     assert_eq!(table.groups().len(), 2);
+    // The reference has another base in each piece and in each column around it.
+    let first: Vec<u8> = (0..row.len())
+        .map(|n| b"ACGTN"[(n % 5 + (n >> 24)) % 5])
+        .collect();
+    let of_reference = |bases: &[u8]| {
+        let sequences = [(b"rA".to_vec(), bases.to_vec())];
+        Genome::from_sequences(sequences.into_iter().collect())
+    };
+    let reference = of_reference(&first);
+    let both = Projector::new([(table, &genome)]).unwrap();
+    let both = both.with_reference(&reference);
     let projector = Projector::new([(table, &genome)]).unwrap();
     // The first window has all, so that it is made in pieces; the others come from
     // several threads, that need rows of different groups.
     let mut window = ProjectedWindow::new(Layout::Rows);
     let whole = place("rA", 0, row.len());
-    projector.project_window(&whole, &mut window).unwrap();
-    assert!(window.bytes == *row);
+    both.project_window(&whole, &mut window).unwrap();
+    assert!(window.bytes[..row.len()] == first && window.bytes[row.len()..] == *row);
     std::thread::scope(|scope| {
         for _ in 0..3 {
-            scope.spawn(|| assert!(compare(&projector, "rA", &[row]) > 300));
+            scope.spawn(|| assert!(compare(&both, "rA", &[&first, row]) > 300));
         }
     });
 
@@ -246,6 +257,21 @@ fn every_kind_of_gap_has_its_state() {
         projector.project_window(&other, &mut window).unwrap();
         assert_eq!(window.bytes, [ABSENT; 9]);
     }
+    for other in [place("rA", 17_500_000, 17_500_009), place("rB", 0, 9)] {
+        both.project_window(&other, &mut window).unwrap_err();
+    }
+    // Another assembly.
+    let longer = of_reference(&[&first[..], b"A"].concat());
+    let other = Projector::new([(table, &genome)]).unwrap();
+    let other = other.with_reference(&longer);
+    let near = place("rA", 0, 9);
+    let error = other.project_window(&near, &mut window).unwrap_err();
+    let wanted = format!(
+        "rA has {} bases, but the genome has {}",
+        row.len(),
+        longer.size(b"rA").unwrap()
+    );
+    assert!(error.to_string().contains(&wanted), "{error}");
     for empty in [place("rA", 5, 5), place("rA", 5, 4)] {
         projector.project_window(&empty, &mut window).unwrap();
         assert!(window.bytes.is_empty() && window.columns == 0);
@@ -285,4 +311,28 @@ fn only_the_net_layer_can_be_projected() {
     let genome = Genome::open("tests/data/net/q.2bit").unwrap();
     let error = Projector::new([(&store.species[0].1, &genome)]).err();
     assert!(error.unwrap().to_string().contains("it is no net layer"));
+
+    // Nor chains with the reference on `-`, whose places are counted from the other end.
+    fs::write(
+        dir.0.join("minus.chain"),
+        "chain 9 rA 50 - 5 15 q 90 + 3 13 1\n10\n\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.0.join("minus.tsv"),
+        "#chain\tid\tnet_level\tsyn_class\tis_rbest\tfill_score\n0\t1\t1\ttop\t.\t9\n",
+    )
+    .unwrap();
+    let args = "convert --to table --layer net --net-info minus.tsv --species a -c minus.chain";
+    dir.done(&format!("{args} -o net"), None);
+    let store = Store::open_layer(&dir.0.join("net"), Layer::Net, None).unwrap();
+    let projector = Projector::new([(&store.species[0].1, &genome)]).unwrap();
+    let mut window = ProjectedWindow::default();
+    let error = projector.project_window(&place("rA", 0, 50), &mut window);
+    assert!(
+        error
+            .unwrap_err()
+            .to_string()
+            .contains("its reference on -")
+    );
 }

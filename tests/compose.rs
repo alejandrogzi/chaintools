@@ -412,6 +412,7 @@ fn what_does_not_fit_is_an_error() {
             "short",
             "chain 5 b 50 + 20 45 c 90 + 5 30 1\n5\t2\t2\n17\n\n",
         ),
+        ("behind", "chain 5 b 50 + 20 45 c 29 + 5 30 1\n25\n\n"),
         ("other", other),
         ("empty", ""),
     ];
@@ -435,6 +436,10 @@ fn what_does_not_fit_is_an_error() {
         ),
         ("compose ab minus", "its reference is on -"),
         ("compose ab short", "its blocks do not fill its span"),
+        (
+            "compose ab behind",
+            "it ends behind the end of its sequence",
+        ),
         (
             "compose ab bc -o ab",
             "must not be the same path as input first chain",
@@ -466,7 +471,7 @@ fn what_does_not_fit_is_an_error() {
         let mut reader = StreamingReader::new(text.as_bytes());
         reader.next_chain().unwrap().unwrap()
     };
-    let composer = Composer::new([chain(files[1].1)]).unwrap();
+    let mut composer = Composer::new([chain(files[1].1)]).unwrap();
     assert!(composer.has(b"b") && !composer.has(b"c"));
     for wrong in [
         OwnedChain {
@@ -483,5 +488,12 @@ fn what_does_not_fit_is_an_error() {
         },
     ] {
         assert!(composer.compose(&wrong, &mut Vec::new()).is_err());
+    }
+    // More chains can come after a question.
+    for chains in 1..4 {
+        let mut composed = Vec::new();
+        composer.compose(&chain(good), &mut composed).unwrap();
+        assert_eq!(composed.len(), chains);
+        composer.add(&chain(files[1].1)).unwrap();
     }
 }

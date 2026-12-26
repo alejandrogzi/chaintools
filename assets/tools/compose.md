@@ -72,7 +72,7 @@ chaintools compose A.B.chain B.C.chain |
 
 ## Memory
 
-The first file is read in parts, the second is kept in memory: 12 bytes for each block and about 50 for each chain. So if the order of the output does not matter to you, let the larger file be the first: compose the swapped files the other way round, and swap the result. `--score` also loads the sequences of A and C that the chains are on.
+The first file is read in parts, the second is kept in memory: 12 bytes for each block and about 50 for each chain. So if the order of the output does not matter to you, let the larger file be the first: compose the swapped files the other way round, and swap the result. `--score` also loads the sequences of A and C that the chains are on, or all of A if the first file comes through a pipe.
 
 ## Errors
 

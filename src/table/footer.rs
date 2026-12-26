@@ -402,12 +402,13 @@ mod tests {
     fn a_footer_says_what_the_library_reads_in_it() {
         // Of each sequence its first tile, the number of tiles, and of chains in each:
         // so many that sequences are in several groups, that groups have several
-        // sequences, and that a tile fills more than a group.
+        // sequences, and that a tile fills more than a group. One name begins with the
+        // last name of the group before it.
         let long = format!("chr3_{}", "random".repeat(40));
         let sequences = [
             ("chr1", 0, 300, 1),
             ("chr1_alt", 7, 2, 1),
-            ("chr2", 100, 180, 1),
+            ("chr1_b", 100, 180, 1),
             (long.as_str(), 5, 131, 1),
             ("chr4", 3, 1, 33_000),
             ("chr5", 0, 6, 1),
@@ -520,7 +521,7 @@ mod tests {
                     asked += u32::from(may_be);
                 }
             }
-            // chr4 is in three groups. chr2 and chr3 are in two each, which have other
+            // chr4 is in three groups. chr1_b and chr3 are in two each, which have other
             // sequences too, so that nothing tells which of them has a tile. The one more
             // is the last tile of a group with only chr1: the next can begin with it.
             assert_eq!((there, asked), (620 + 2, 622 + 180 + 131 + 1));

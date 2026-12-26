@@ -93,6 +93,7 @@ A table knows only the sequences that its chains are on, so it cannot tell `chrY
 
 - With `--strict-regions` the last two rows are errors, in both columns.
 - `convert` knows the sequences from its `--reference`, so it needs no `--reference-sizes`.
+- `HLA-A*01:01:01:01` could also be a mistyped place. Without chains it is taken as the name of a sequence only with `--reference-sizes`, and is an error otherwise.
 - `--region chrY` stands for the whole sequence. If its size is not known there is no such place, and `query` has no line for it.
 - Sizes of the reference that are not those of the chains are an error.
 - A place that goes beyond the end of its sequence is answered as it is, with a warning. `depth` ends at the end of the sequence.
