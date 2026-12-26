@@ -151,7 +151,7 @@ where
 
 /// Writes block lines in dense format.
 ///
-/// Writes each block on its own line: `size [dt dq]` where dt (target gap)
+/// Writes each block on its own line: `size [dt dq]` where dt (reference gap)
 /// and dq (query gap) are only included for non-final blocks. Adds a blank
 /// line after the last block.
 ///

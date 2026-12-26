@@ -51,7 +51,7 @@ Sort chain records from a chain file or standard input.
 ## Sorting
 
 - `--sort-by score`: sort by score descending.
-- `--sort-by target`: sort by target name, then target start.
+- `--sort-by reference`: sort by reference name, then reference start. The old name `target` still works.
 - `--sort-by query`: sort by query name, then query start.
 - `--max-gb <GB>`: spill sorted runs to temporary files when the in-memory
   working set grows past this limit. The default is `8`.
@@ -72,10 +72,10 @@ Sort chain records from a chain file or standard input.
 - Output can go to `--out-chain <PATH>` or standard output.
 - Output is compressed when its name ends in `.gz`, `.bgz` or `.zst`, or with
   `--compress`.
-- Sorting mode is selected with `--sort-by score|target|query` instead of
+- Sorting mode is selected with `--sort-by score|reference|query` instead of
   separate UCSC boolean flags.
 - Equal primary keys are normalized to a deterministic order. Ties are broken by
-  chain id, then target fields, then query fields, then remaining chain content.
+  chain id, then reference fields, then query fields, then remaining chain content.
 - The implementation preserves existing chain ids by default. Pass `--rename`
   to renumber them sequentially in sorted order, similar to UCSC
   `chainMergeSort`.

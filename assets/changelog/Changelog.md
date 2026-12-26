@@ -33,6 +33,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   image and the tests name the features they need instead:
   `cli,gzip,zstd,bam,table`.
 - `convert` needs `--reference` and `--query` only for VCF, MAF and BAM.
+- **The two sides of a chain are called reference and query everywhere**, never
+  target. In `filter` the options are now `--reference-names`,
+  `--min-reference-start` and so on, and `sort` has `--sort-by reference`. The old
+  names still work.
+- **`stats` and `compare` print `reference` instead of `target`** in the names of
+  rows, columns and sections, like `reference_span_bp` and `BY REFERENCE`.
+  Programs that read these names have to be adapted. The values are the same.
 
 ## [0.0.15] - 2026-12-25
 

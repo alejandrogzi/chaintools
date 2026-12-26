@@ -14,7 +14,7 @@ use super::output::CompressArgs;
 
 /// Command-line arguments for the swap subcommand.
 ///
-/// Swaps the target and query sides of every chain, equivalent to UCSC
+/// Swaps the reference and query sides of every chain, equivalent to UCSC
 /// `chainSwap`. The swapped chain describes the same alignment in the opposite
 /// direction; scores and chain IDs are preserved and output order matches input
 /// order (pipe into `chaintools sort` if sorted output is needed).
@@ -49,7 +49,7 @@ pub struct SwapArgs {
 
 /// Runs the swap subcommand.
 ///
-/// Streams chains, swaps each chain's target and query sides, and writes the
+/// Streams chains, swaps each chain's reference and query sides, and writes the
 /// result. Metadata/comment lines are passed through unchanged.
 ///
 /// # Arguments
@@ -143,10 +143,10 @@ fn process_stream(
     Ok(line.finish()?)
 }
 
-/// Swaps a chain's target and query sides in place (UCSC `chainSwap`).
+/// Swaps a chain's reference and query sides in place (UCSC `chainSwap`).
 ///
 /// The swapped chain describes the same alignment in the opposite direction:
-/// the old query becomes the new target (always on `+`) and the old target
+/// the old query becomes the new reference (always on `+`) and the old reference
 /// becomes the new query, keeping the original query strand. Score and chain ID
 /// are untouched.
 ///
@@ -168,7 +168,7 @@ fn swap_chain(chain: &mut OwnedChain, offset: usize) -> Result<(), ChainError> {
     if chain.reference_strand != Strand::Plus {
         return Err(format_error(
             offset,
-            "cannot swap a chain whose target strand is not +",
+            "cannot swap a chain whose reference strand is not +",
         ));
     }
     super::validate_block_spans(chain, offset)?;
@@ -196,8 +196,8 @@ fn swap_chain(chain: &mut OwnedChain, offset: usize) -> Result<(), ChainError> {
     chain.reference_end = reference_end;
     chain.query_start = query_start;
     chain.query_end = query_end;
-    // The new target is the old query read on `+`, and the new query is the old
-    // target read in the old query's direction: the strand letter carries over.
+    // The new reference is the old query read on `+`, and the new query is the old
+    // reference read in the old query's direction: the strand letter carries over.
 
     match chain.query_strand {
         Strand::Plus => {
@@ -251,7 +251,7 @@ mod tests {
 
     /// One `+/+` block.
     const PLUS_ONE_BLOCK: &str = "chain 100 chr1 1000 + 10 30 qry1 500 + 40 60 7\n20\n\n";
-    /// Several `+/+` blocks with unequal target/query gaps.
+    /// Several `+/+` blocks with unequal reference/query gaps.
     const PLUS_MANY_BLOCKS: &str =
         "chain 4200 chr1 1000 + 10 63 qry1 500 + 40 93 9\n20\t3\t1\n10\t5\t7\n15\n\n";
     /// One `+/-` block.
@@ -306,8 +306,8 @@ mod tests {
 
     #[test]
     fn swaps_single_minus_block_from_sizes() {
-        // New target = query on +: 20 - 7 = 13 .. 20 - 3 = 17.
-        // New query = target on -: 100 - 4 = 96 .. 100 - 0 = 100.
+        // New reference = query on +: 20 - 7 = 13 .. 20 - 3 = 17.
+        // New query = reference on -: 100 - 4 = 96 .. 100 - 0 = 100.
         assert_eq!(
             swap_text(MINUS_ONE_BLOCK),
             "chain 250 qry2 20 + 13 17 chr2 100 - 96 100 11\n4\n\n"
@@ -360,11 +360,11 @@ mod tests {
             &mut stderr,
         )
         .expect_err("short block list should be rejected");
-        assert!(err.to_string().contains("do not sum to the target span"));
+        assert!(err.to_string().contains("do not sum to the reference span"));
     }
 
     #[test]
-    fn rejects_minus_target_strand() {
+    fn rejects_minus_reference_strand() {
         let mut stdin = Cursor::new(b"chain 1 chr1 100 - 0 4 qry1 100 + 0 4 1\n4\n\n".to_vec());
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -378,7 +378,7 @@ mod tests {
             &mut stdout,
             &mut stderr,
         )
-        .expect_err("minus target strand should be rejected");
-        assert!(err.to_string().contains("target strand is not +"));
+        .expect_err("minus reference strand should be rejected");
+        assert!(err.to_string().contains("reference strand is not +"));
     }
 }

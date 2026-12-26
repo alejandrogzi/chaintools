@@ -22,7 +22,7 @@ use super::output::CompressArgs;
 /// # Examples
 ///
 /// ```bash
-/// chaintools anti-repeat --reference target.2bit --query query.2bit --chain input.chain --out-chain filtered.chain
+/// chaintools anti-repeat --reference reference.2bit --query query.2bit --chain input.chain --out-chain filtered.chain
 /// ```
 #[derive(Debug, Args)]
 pub struct AntiRepeatArgs {
@@ -100,7 +100,7 @@ pub struct AntiRepeatArgs {
 ///
 /// ```bash
 /// # Filter repeats using 2bit files
-/// chaintools anti-repeat --reference target.2bit --query query.2bit --chain input.chain --out-chain filtered.chain
+/// chaintools anti-repeat --reference reference.2bit --query query.2bit --chain input.chain --out-chain filtered.chain
 ///
 /// # Filter from stdin with gzip output
 /// chaintools anti-repeat --reference ref.2bit --query qry.2bit --gzip > output.chain.gz
@@ -366,13 +366,13 @@ mod tests {
         let cli = Harness::try_parse_from([
             "chaintools",
             "--reference",
-            "target.2bit",
+            "reference.2bit",
             "--query",
             "query.2bit",
         ])
         .expect("anti-repeat arguments should parse");
 
-        assert_eq!(cli.args.reference, PathBuf::from("target.2bit"));
+        assert_eq!(cli.args.reference, PathBuf::from("reference.2bit"));
         assert_eq!(cli.args.query, PathBuf::from("query.2bit"));
         assert!(cli.args.chain.is_none());
         assert!(cli.args.out_chain.is_none());

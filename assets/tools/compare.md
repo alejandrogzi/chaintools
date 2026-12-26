@@ -44,15 +44,15 @@ Both inputs must be paths; there is no stdin mode.
 
 - `--chain-a <PATH>` / `-a`: first chain file.
 - `--chain-b <PATH>` / `-b`: second chain file.
-- `--by-sequence`: add the per-target agreement table and top-chain lists.
-- `--top <N>`: with `--by-sequence`, show the top `N` scored chains per target.
+- `--by-sequence`: add the per-reference agreement table and top-chain lists.
+- `--top <N>`: with `--by-sequence`, show the top `N` scored chains per reference sequence.
   Default `3`.
 - `--memory-ceiling <GIB>` / `-M`: fail when the canonical-mapping estimate exceeds this many GiB. Default `16`.
 
 ## What is compared
 
 Every aligned block is canonicalized into the base-to-base relation it
-represents: a `(target, query, strand, diagonal)` key plus a target interval.
+represents: a `(reference, query, strand, diagonal)` key plus a reference interval.
 Within a key, overlapping and adjacent intervals are merged and duplicates are
 removed. The result is independent of chain IDs, chain order, chain splitting,
 and block splitting along the same mapping diagonal.
@@ -68,23 +68,23 @@ coordinate matching are never used as equivalence tests.
   B-only bp, `A_retained_by_B = shared / A`, `B_retained_by_A = shared / B`,
   pair Dice and pair Jaccard. The directional values are not called
   precision/recall: neither file is ground truth.
-- **COVERAGE / AMBIGUITY** — unique target and query bp covered by the
+- **COVERAGE / AMBIGUITY** — unique reference and query bp covered by the
   mappings, and bp mapped more than once on each side. This distinguishes
   genuinely broader coverage from redundant multi-mapping.
 - **CONTINUITY** — chains, blocks, chain aligned-bp N50/L50, largest chain,
-  median blocks per chain, and chromosome fragmentation (median target top-1
+  median blocks per chain, and chromosome fragmentation (median reference top-1
   and top-3 share, median/max chains→90%), reusing the `stats` metrics.
-- **GAPS** — target/query gap bp, gap-event counts, and largest gaps as A/B
+- **GAPS** — reference/query gap bp, gap-event counts, and largest gaps as A/B
   rows with absolute and percent delta. Fewer gaps is not automatically
   reported as better.
 - **INTERPRETATION** — one or two lines drawn only from the measured
   dimensions: mappings identical (possibly with a fragmentation difference),
   or differing (Dice quoted, no winner declared); broader coverage with no
   additional multi-mapping if that holds. There is no combined quality score.
-- **BY TARGET** (with `--by-sequence`) — per-target continuity (chains,
-  top-1/top-3 share, N50, chains→90%) alongside per-target A-only/B-only/
+- **BY REFERENCE** (with `--by-sequence`) — per-reference continuity (chains,
+  top-1/top-3 share, N50, chains→90%) alongside per-reference A-only/B-only/
   shared bp and Dice, so divergences can be localized. Followed by the top
-  `N` scored chains of each file per target.
+  `N` scored chains of each file per reference sequence.
 
 ## Example: identical mappings, different fragmentation
 
@@ -105,9 +105,9 @@ pair_Jaccard	100.00%
 
 COVERAGE / AMBIGUITY
 metric	A	B
-unique_target_covered_bp	24	24
+unique_reference_covered_bp	24	24
 unique_query_covered_bp	24	24
-target_bp_mapped_more_than_once	0	0
+reference_bp_mapped_more_than_once	0	0
 query_bp_mapped_more_than_once	0	0
 
 CONTINUITY
@@ -118,19 +118,19 @@ chain_aligned_bp_n50	24	12
 chain_aligned_bp_l50	1	1
 largest_chain_aligned_bp	24	12
 median_blocks_per_chain	2.0	1.0
-median_target_top1_share	100.00%	50.00%
-median_target_top3_share	100.00%	100.00%
-median_target_chains_to_90pct	1.0	2.0
-max_target_chains_to_90pct	1	2
+median_reference_top1_share	100.00%	50.00%
+median_reference_top3_share	100.00%	100.00%
+median_reference_chains_to_90pct	1.0	2.0
+max_reference_chains_to_90pct	1	2
 
 GAPS
 metric	A	B	absolute_delta	percent_delta
-target_gap_bp	0	0	+0	0.00%
+reference_gap_bp	0	0	+0	0.00%
 query_gap_bp	0	0	+0	0.00%
-target_only_gap_events	0	0	+0	0.00%
+reference_only_gap_events	0	0	+0	0.00%
 query_only_gap_events	0	0	+0	0.00%
 dual_gap_events	0	0	+0	0.00%
-largest_target_gap	0	0	+0	0.00%
+largest_reference_gap	0	0	+0	0.00%
 largest_query_gap	0	0	+0	0.00%
 
 INTERPRETATION
@@ -143,7 +143,7 @@ point of the tool.
 ## Compatibility
 
 Before comparing, both files are fully validated (same checks as `stats`) and
-sequence sizes are cross-checked. The same target or query name assigned
+sequence sizes are cross-checked. The same reference or query name assigned
 conflicting sizes in the two files is fatal. A sequence present in only one
 file is not an error — that may be a real coverage difference.
 

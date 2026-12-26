@@ -34,7 +34,7 @@ Filters chains that are dominated by soft-masked sequence or degenerate nucleoti
 
 ```bash
 chaintools anti-repeat \
-  --reference target.2bit-or-fasta \
+  --reference reference.2bit-or-fasta \
   --query query.2bit-or-fasta \
   [--chain input.chain] \
   [--out-chain output.chain] \

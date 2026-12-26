@@ -39,7 +39,7 @@ pub struct ConvertArgs {
         long = "reference",
         value_name = "PATH",
         required_if_eq_any([("to", "vcf"), ("to", "maf"), ("to", "bam")]),
-        help = "Path to the reference (target) sequence file (.2bit, .fa, .fasta, .fna, and gzip variants). For vcf, maf and bam."
+        help = "Path to the reference sequence file (.2bit, .fa, .fasta, .fna, and gzip variants). For vcf, maf and bam."
     )]
     reference: Option<PathBuf>,
 
@@ -247,7 +247,7 @@ where
 ///
 /// `@SQ` entries are taken from the reference genome rather than from a pre-scan
 /// of the chains: a BAM header must be complete before the first record, and the
-/// chain stream may be an unrewindable pipe. Every chain's declared target size
+/// chain stream may be an unrewindable pipe. Every chain's declared reference size
 /// is checked against that header, so contradictory sizes are rejected instead
 /// of silently accepted.
 #[cfg(feature = "bam")]
@@ -319,7 +319,7 @@ fn bam_header(reference: &SequenceResolver) -> Result<noodles_sam::Header, CliEr
     Ok(builder.build())
 }
 
-/// Resolves a chain's target contig to its `@SQ` index, checking its length.
+/// Resolves a chain's reference contig to its `@SQ` index, checking its length.
 #[cfg(feature = "bam")]
 fn reference_sequence_id(
     header: &noodles_sam::Header,
@@ -341,7 +341,7 @@ fn reference_sequence_id(
         return Err(CliError::Chain(format_error(
             offset,
             format!(
-                "chain declares target {} as {} bases but the reference has {}",
+                "chain declares sequence {} as {} bases but the reference has {}",
                 String::from_utf8_lossy(&chain.reference_name),
                 chain.reference_size,
                 reference_sequence.length()
@@ -455,14 +455,14 @@ struct Sequences {
 }
 
 impl Sequences {
-    /// Fetches a chain's target span and its strand-oriented query span.
+    /// Fetches a chain's reference span and its strand-oriented query span.
     ///
-    /// The target is always read on `+`; a `-` query is fetched from its forward
+    /// The reference is always read on `+`; a `-` query is fetched from its forward
     /// coordinates and reverse-complemented, so the returned query bases run in
     /// the same direction as the chain's own query coordinates. This mirrors
     /// [`chaintools::seq::score::chainscore::ChainScorer::score_chain`].
     fn fetch_chain(&mut self, chain: &OwnedChain) -> Result<(Vec<u8>, Vec<u8>), ChainError> {
-        let reference_len = span(chain.reference_start, chain.reference_end, "target")?;
+        let reference_len = span(chain.reference_start, chain.reference_end, "reference")?;
         let query_len = span(chain.query_start, chain.query_end, "query")?;
 
         let reference_seq = self.reference.fetch(
@@ -565,7 +565,7 @@ fn write_vcf_header<W: Write>(writer: &mut W) -> Result<(), CliError> {
 
 /// Emits the VCF records for one chain, returning how many were written.
 ///
-/// Walks the chain block by block against the already-fetched target and
+/// Walks the chain block by block against the already-fetched reference and
 /// oriented query spans: aligned bases yield one record per mismatching base,
 /// and each gap between blocks yields one indel or replacement record. Records
 /// follow chain traversal order and are never buffered for sorting.
@@ -585,7 +585,7 @@ fn write_chain_variants<W: Write>(
         let size = block.size as usize;
         let reference_off = (reference_pos - chain.reference_start) as usize;
         let query_off = (query_pos - chain.query_start) as usize;
-        let reference_block = slice(reference_seq, reference_off, size, offset, "target")?;
+        let reference_block = slice(reference_seq, reference_off, size, offset, "reference")?;
         let query_block = slice(query_seq, query_off, size, offset, "query")?;
 
         for (step, (&reference_base, &query_base)) in
@@ -666,7 +666,7 @@ struct GapContext<'a> {
 
 /// Writes the record for one inter-block gap, returning how many were written.
 ///
-/// A target-only gap is a deletion, a query-only gap is an insertion, and a gap
+/// A reference-only gap is a deletion, a query-only gap is an insertion, and a gap
 /// on both sides is emitted as a whole-interval replacement: a chain does not
 /// define a base-level alignment inside a dual-sided gap, so none is invented.
 fn write_gap_variant<W: Write>(
@@ -684,7 +684,7 @@ fn write_gap_variant<W: Write>(
         gap.reference_off,
         gap.reference_gap,
         offset,
-        "target gap",
+        "reference gap",
     )?
     .to_ascii_uppercase();
     let inserted = slice(
@@ -701,7 +701,7 @@ fn write_gap_variant<W: Write>(
             // Both alleles are non-empty, so no anchor base is needed.
             (u64::from(gap.reference_pos) + 1, deleted, inserted)
         } else if gap.reference_off > 0 {
-            // Anchor on the preceding target base (the last base of the block
+            // Anchor on the preceding reference base (the last base of the block
             // just walked), which is always inside the fetched span.
             let anchor = gap.reference_seq[gap.reference_off - 1].to_ascii_uppercase();
             let mut reference_allele = vec![anchor];
@@ -714,7 +714,7 @@ fn write_gap_variant<W: Write>(
                 alternate_allele,
             )
         } else {
-            // The gap starts at the first base of the chain's target span, so
+            // The gap starts at the first base of the chain's reference span, so
             // there is no preceding base to anchor on: use the following one
             // rather than underflowing the coordinate.
             let anchor = slice(
@@ -722,7 +722,7 @@ fn write_gap_variant<W: Write>(
                 gap.reference_off + gap.reference_gap,
                 1,
                 offset,
-                "target anchor",
+                "reference anchor",
             )?[0]
                 .to_ascii_uppercase();
             let mut reference_allele = deleted;
@@ -915,7 +915,7 @@ where
         let reference_off = (reference_pos - chain.reference_start) as usize;
         let query_off = (query_pos - chain.query_start) as usize;
         segment.push_aligned(
-            slice(reference_seq, reference_off, size, offset, "target")?,
+            slice(reference_seq, reference_off, size, offset, "reference")?,
             slice(query_seq, query_off, size, offset, "query")?,
         );
 
@@ -941,7 +941,7 @@ where
                 reference_off + size,
                 reference_gap,
                 offset,
-                "target gap",
+                "reference gap",
             )?);
         } else if query_gap > 0 {
             segment.push_query_gap(slice(
@@ -1366,8 +1366,8 @@ mod tests {
     }
 
     #[test]
-    fn vcf_uses_a_following_anchor_at_the_start_of_the_target_span() {
-        // A leading zero-length block puts the gap at target offset 0, where
+    fn vcf_uses_a_following_anchor_at_the_start_of_the_reference_span() {
+        // A leading zero-length block puts the gap at reference offset 0, where
         // there is no preceding base to anchor on.
         let genomes = genomes("ACGT", "GACGT");
         let records = vcf_records(
@@ -1688,7 +1688,7 @@ mod tests {
 
     #[cfg(feature = "bam")]
     #[test]
-    fn bam_rejects_a_chain_target_size_that_contradicts_the_reference() {
+    fn bam_rejects_a_chain_reference_size_that_contradicts_the_reference() {
         let genomes = genomes("ACGTACGT", "ACGTACGT");
         let mut stdin = Cursor::new(b"chain 100 chr1 9 + 0 8 qry1 8 + 0 8 1\n8\n\n".to_vec());
         let mut stdout = Vec::new();
@@ -1707,7 +1707,7 @@ mod tests {
             &mut stdout,
             &mut stderr,
         )
-        .expect_err("contradictory target size should be rejected");
+        .expect_err("contradictory reference size should be rejected");
         assert!(err.to_string().contains("but the reference has 8"), "{err}");
     }
 

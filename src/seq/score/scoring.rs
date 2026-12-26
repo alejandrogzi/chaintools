@@ -7,8 +7,8 @@
 //! The canonical representation is a `256 x 256` integer matrix indexed by raw
 //! sequence bytes, exactly like kent's `axtScoreScheme.matrix`. Only A/C/G/T
 //! (in every case combination) are nonzero; every byte pair involving `N` or
-//! any other character scores `0`. The matrix is indexed `matrix[query][target]`
-//! (query base selects the row, target base selects the column).
+//! any other character scores `0`. The matrix is indexed `matrix[query][reference]`
+//! (query base selects the row, reference base selects the column).
 
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -50,7 +50,7 @@ impl ScoreMatrix {
     pub fn default_dna() -> ScoreMatrix {
         let mut m = Box::new([[0i32; 256]; 256]);
 
-        // Lower-case core matrix, query (row) x target (column).
+        // Lower-case core matrix, query (row) x reference (column).
         let core: [[i32; 4]; 4] = [
             [91, -114, -31, -123],
             [-114, 100, -125, -31],
@@ -172,19 +172,19 @@ impl ScoreMatrix {
         Ok(ScoreMatrix { m })
     }
 
-    /// Returns the score for a (query, target) byte pair.
+    /// Returns the score for a (query, reference) byte pair.
     ///
     /// # Arguments
     ///
     /// * `q` - Query base byte (row index)
-    /// * `t` - Target base byte (column index)
+    /// * `r` - Reference base byte (column index)
     ///
     /// # Output
     ///
     /// Returns the matrix entry (`0` for any non-ACGT byte on either axis).
     #[inline]
-    pub fn pair(&self, q: u8, t: u8) -> i32 {
-        self.m[q as usize][t as usize]
+    pub fn pair(&self, q: u8, r: u8) -> i32 {
+        self.m[q as usize][r as usize]
     }
 
     /// Derives a compact, cache-friendly representation for hot loops.
@@ -230,8 +230,8 @@ impl std::fmt::Debug for ScoreMatrix {
             .iter()
             .map(|&q| {
                 let mut row = [0i32; 4];
-                for (j, &t) in TRANS.iter().enumerate() {
-                    row[j] = self.m[q as usize][t as usize];
+                for (j, &r) in TRANS.iter().enumerate() {
+                    row[j] = self.m[q as usize][r as usize];
                 }
                 row
             })
@@ -252,10 +252,10 @@ pub struct CompactMatrix {
 }
 
 impl CompactMatrix {
-    /// Returns the score for a (query, target) byte pair.
+    /// Returns the score for a (query, reference) byte pair.
     #[inline]
-    pub fn pair(&self, q: u8, t: u8) -> i32 {
-        self.small[self.code[q as usize] as usize][self.code[t as usize] as usize]
+    pub fn pair(&self, q: u8, r: u8) -> i32 {
+        self.small[self.code[q as usize] as usize][self.code[r as usize] as usize]
     }
 }
 
@@ -349,8 +349,8 @@ mod tests {
     fn default_matrix_is_symmetric() {
         let m = ScoreMatrix::default_dna();
         for &q in &TRANS {
-            for &t in &TRANS {
-                assert_eq!(m.pair(q, t), m.pair(t, q), "asymmetry at {q} {t}");
+            for &r in &TRANS {
+                assert_eq!(m.pair(q, r), m.pair(r, q), "asymmetry at {q} {r}");
             }
         }
     }
@@ -360,11 +360,11 @@ mod tests {
         let m = ScoreMatrix::default_dna();
         let c = m.compact();
         for q in 0u16..=255 {
-            for t in 0u16..=255 {
+            for r in 0u16..=255 {
                 assert_eq!(
-                    c.pair(q as u8, t as u8),
-                    m.pair(q as u8, t as u8),
-                    "mismatch at ({q}, {t})"
+                    c.pair(q as u8, r as u8),
+                    m.pair(q as u8, r as u8),
+                    "mismatch at ({q}, {r})"
                 );
             }
         }
@@ -391,12 +391,12 @@ mod tests {
 
     #[test]
     fn asymmetric_custom_matrix_honors_orientation() {
-        // Deliberately asymmetric: query=A,target=C is 7 but query=C,target=A
+        // Deliberately asymmetric: query=A,reference=C is 7 but query=C,reference=A
         // is 9. This catches a transpose bug that the symmetric default hides.
         let scheme = "A C G T\n1 7 0 0\n9 2 0 0\n0 0 3 0\n0 0 0 4\n";
         let m = ScoreMatrix::from_lf(Cursor::new(scheme)).expect("parse scheme");
-        assert_eq!(m.pair(b'A', b'C'), 7); // query A, target C
-        assert_eq!(m.pair(b'C', b'A'), 9); // query C, target A
+        assert_eq!(m.pair(b'A', b'C'), 7); // query A, reference C
+        assert_eq!(m.pair(b'C', b'A'), 9); // query C, reference A
         assert_eq!(m.pair(b'A', b'A'), 1);
         assert_eq!(m.pair(b'T', b'T'), 4);
         // Case propagation keeps the asymmetry.

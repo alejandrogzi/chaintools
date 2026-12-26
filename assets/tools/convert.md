@@ -37,7 +37,7 @@ A chain records alignment geometry but no bases, so both genomes are required fo
 ```bash
 chaintools convert \
   --to vcf|maf|bam \
-  --reference target.2bit-or-fasta \
+  --reference reference.2bit-or-fasta \
   --query query.2bit-or-fasta \
   [--chain input.chain] \
   [--output out.vcf] \
@@ -58,10 +58,10 @@ For VCF and MAF the name of the output decides about compression: `.gz` and `.bg
 
 ## VCF
 
-The chain target is the REF genome and the chain query is the ALT genome.
+The chain reference is the REF genome and the chain query is the ALT genome.
 
 - Each mismatching aligned base becomes one record. Soft-masking is ignored (case-insensitive comparison) and a difference involving a non-`ACGT` base is not called.
-- `dt > 0, dq == 0` becomes a deletion, `dt == 0, dq > 0` an insertion, both anchored on the preceding reference base — or on the following one when the event sits at the start of the chain's target span, so no coordinate underflows.
+- `dt > 0, dq == 0` becomes a deletion, `dt == 0, dq > 0` an insertion, both anchored on the preceding reference base — or on the following one when the event sits at the start of the chain's reference span, so no coordinate underflows.
 - `dt > 0 && dq > 0` becomes one replacement record carrying the whole reference gap against the whole query gap: a chain defines no base-level alignment inside a dual-sided gap and none is invented.
 - Redundant shared suffix then prefix bases are trimmed while keeping both alleles non-empty. Repeat-aware left alignment is *not* performed; run `bcftools norm` if you need it.
 - `INFO` carries `CHAIN_ID`, `QUERY_CHROM`, `QUERY_POS`, and `STRAND`. `QUAL` is `.` and `FILTER` is `PASS`. There are no sample or genotype columns.
@@ -74,13 +74,13 @@ Pairwise MAF, one stanza per continuously aligned segment.
 - Aligned blocks and one-sided gaps extend the current stanza; a one-sided gap is emitted as sequence against `-` on the other row.
 - A dual-sided gap ends the stanza and the next aligned block starts a new one, for the same reason as above.
 - Sequence text is verbatim, so soft-masking is preserved and stripping `-` reproduces the declared source interval exactly.
-- The target row is `+`; the query row keeps the chain's strand, and its `start`/`size` are in that orientation, as MAF requires.
+- The reference row is `+`; the query row keeps the chain's strand, and its `start`/`size` are in that orientation, as MAF requires.
 
 ## BAM
 
 Each emitted record is an assembly-alignment segment, not a sequencing read.
 
-- `@SQ` entries come from the reference genome, sorted by name: a BAM header must be complete before the first record, and the chain stream may be an unrewindable pipe. Every chain's declared target size is checked against that header, so contradictory sizes are rejected rather than silently accepted.
+- `@SQ` entries come from the reference genome, sorted by name: a BAM header must be complete before the first record, and the chain stream may be an unrewindable pipe. Every chain's declared reference size is checked against that header, so contradictory sizes are rejected rather than silently accepted.
 - `QNAME` is `query.chain_id`, suffixed `query.chain_id.1`, `.2`, … when a chain is split at a dual-sided gap. Distinct names mean no supplementary-alignment bookkeeping is needed.
 - `CIGAR` uses `=`/`X` (the exact bases are known) plus `I`/`D` for one-sided chain gaps.
 - `FLAG` carries the reverse bit for a `-` query and `SEQ` is the oriented query sequence. `MAPQ` is 0 and `QUAL` is absent. No `@RG`, sample names, read groups, or platform metadata are fabricated.

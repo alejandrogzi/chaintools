@@ -9,7 +9,7 @@ const SORTING: [&str; 2] = [
 ];
 
 const FILTER: [&str; 2] = [
-    "target/release/chaintools filter -c {chain} -o out.chain --min-score 15000 --min-target-start 12400 --threads 16",
+    "target/release/chaintools filter -c {chain} -o out.chain --min-score 15000 --min-reference-start 12400 --threads 16",
     "./bench/chainFilter {chain} -minScore=15000 -tStartMin=12400 > out.chain",
 ];
 
@@ -294,13 +294,15 @@ fn prepare_liftover_bed(chain: &str) {
 /// Builds the release binaries the benchmark commands invoke.
 fn build_release() {
     let status = Command::new("cargo")
-        .args(["build", "--release", "--features", "cli,gzip,zstd,bam,table"])
+        .args([
+            "build",
+            "--release",
+            "--features",
+            "cli,gzip,zstd,bam,table",
+        ])
         .status()
         .expect("Failed to run cargo build");
-    assert!(
-        status.success(),
-        "cargo build --release failed"
-    );
+    assert!(status.success(), "cargo build --release failed");
 }
 
 /// Main entry point for the benchmark utility.

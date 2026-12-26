@@ -90,7 +90,7 @@ enum Command {
     Depth(depth::DepthArgs),
     #[command(about = "Filter chain files")]
     Filter(filter::FilterArgs),
-    #[command(about = "Map BED coordinates through a chain (reference/target -> query)")]
+    #[command(about = "Map BED coordinates through a chain (reference -> query)")]
     Liftover(liftover::LiftoverArgs),
     #[command(about = "Merge chain files")]
     Merge(merge::MergeArgs),
@@ -108,7 +108,7 @@ enum Command {
     Sql(sql::SqlArgs),
     #[command(about = "Summarize alignment, gap, and continuity statistics")]
     Stats(stats::StatsArgs),
-    #[command(about = "Swap the target and query sides of chains (UCSC chainSwap)")]
+    #[command(about = "Swap the reference and query sides of chains (UCSC chainSwap)")]
     Swap(swap::SwapArgs),
 }
 
@@ -347,7 +347,7 @@ pub(crate) fn ensure_inputs_exist(
 
 /// Checks that a chain's block list accounts for exactly both header spans.
 ///
-/// `sum(sizes) + sum(inner target gaps)` must equal the target span, and the
+/// `sum(sizes) + sum(inner reference gaps)` must equal the reference span, and the
 /// same must hold on the query side. Widened to `u64` so a malformed chain is
 /// reported instead of overflowing. Shared by `swap` and `liftover`, which both
 /// have to trust these spans before transforming coordinates.
@@ -376,12 +376,17 @@ pub(crate) fn validate_block_spans(
         }
     }
 
-    let reference_span = span_len(chain.reference_start, chain.reference_end, offset, "target")?;
+    let reference_span = span_len(
+        chain.reference_start,
+        chain.reference_end,
+        offset,
+        "reference",
+    )?;
     let query_span = span_len(chain.query_start, chain.query_end, offset, "query")?;
     if reference != u64::from(reference_span) {
         return Err(span_error(
             offset,
-            "chain blocks do not sum to the target span",
+            "chain blocks do not sum to the reference span",
         ));
     }
     if query != u64::from(query_span) {
@@ -582,7 +587,7 @@ mod tests {
             "chaintools",
             "anti-repeat",
             "--reference",
-            "target.2bit",
+            "reference.2bit",
             "--query",
             "query.2bit",
         ])

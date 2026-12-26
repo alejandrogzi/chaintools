@@ -21,14 +21,14 @@ pub struct StatsArgs {
     )]
     chain: Option<PathBuf>,
 
-    #[arg(long, help = "Add per-target fragmentation and top-chain tables")]
+    #[arg(long, help = "Add per-reference fragmentation and top-chain tables")]
     by_sequence: bool,
 
     #[arg(
         long,
         value_name = "N",
         default_value_t = 3,
-        help = "Top scored chains to show per target with --by-sequence"
+        help = "Top scored chains to show per reference sequence with --by-sequence"
     )]
     top: usize,
 }
@@ -38,16 +38,16 @@ pub(crate) struct ChainSummary {
     pub(crate) id: u64,
     pub(crate) score: i64,
     pub(crate) aligned_bp: u64,
-    pub(crate) target_span: u64,
+    pub(crate) reference_span: u64,
     pub(crate) query_span: u64,
     pub(crate) blocks: u64,
-    pub(crate) target_gap_bp: u64,
+    pub(crate) reference_gap_bp: u64,
     pub(crate) query_gap_bp: u64,
     pub(crate) largest_gap: u64,
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct TargetStats {
+pub(crate) struct ReferenceStats {
     pub(crate) total_aligned_bp: u64,
     pub(crate) top1_share: f64,
     pub(crate) top3_share: f64,
@@ -58,7 +58,7 @@ pub(crate) struct TargetStats {
     pub(crate) chain_summaries: Vec<ChainSummary>,
 }
 
-impl TargetStats {
+impl ReferenceStats {
     pub(crate) fn chain_count(&self) -> u64 {
         self.chain_summaries.len() as u64
     }
@@ -91,14 +91,14 @@ pub(crate) struct ChainStats {
     pub(crate) chains: u64,
     pub(crate) blocks: u64,
     pub(crate) aligned_pair_bp: u64,
-    pub(crate) target_span_bp: u64,
+    pub(crate) reference_span_bp: u64,
     pub(crate) query_span_bp: u64,
-    pub(crate) target_gap_bp: u64,
+    pub(crate) reference_gap_bp: u64,
     pub(crate) query_gap_bp: u64,
-    pub(crate) target_only_gap_events: u64,
+    pub(crate) reference_only_gap_events: u64,
     pub(crate) query_only_gap_events: u64,
     pub(crate) dual_gap_events: u64,
-    pub(crate) largest_target_gap: u64,
+    pub(crate) largest_reference_gap: u64,
     pub(crate) largest_query_gap: u64,
     pub(crate) plus_chains: u64,
     pub(crate) minus_chains: u64,
@@ -110,13 +110,13 @@ pub(crate) struct ChainStats {
     pub(crate) chain_aligned_l50: u64,
     pub(crate) median_chain_aligned_bp: f64,
     pub(crate) median_blocks_per_chain: f64,
-    pub(crate) median_target_top1_share: f64,
-    pub(crate) median_target_top3_share: f64,
-    pub(crate) median_target_chains_90: f64,
-    pub(crate) max_target_chains_90: u64,
-    pub(crate) target_sizes: BTreeMap<Vec<u8>, u32>,
+    pub(crate) median_reference_top1_share: f64,
+    pub(crate) median_reference_top3_share: f64,
+    pub(crate) median_reference_chains_90: f64,
+    pub(crate) max_reference_chains_90: u64,
+    pub(crate) reference_sizes: BTreeMap<Vec<u8>, u32>,
     pub(crate) query_sizes: BTreeMap<Vec<u8>, u32>,
-    pub(crate) targets: BTreeMap<Vec<u8>, TargetStats>,
+    pub(crate) references: BTreeMap<Vec<u8>, ReferenceStats>,
     chain_aligned_bps: Vec<u64>,
     chain_block_counts: Vec<u64>,
 }
@@ -124,10 +124,10 @@ pub(crate) struct ChainStats {
 impl ChainStats {
     fn add_chain(&mut self, chain: &OwnedChain) -> Result<(), CliError> {
         record_size(
-            &mut self.target_sizes,
+            &mut self.reference_sizes,
             &chain.reference_name,
             chain.reference_size,
-            "target",
+            "reference",
         )?;
         record_size(
             &mut self.query_sizes,
@@ -137,9 +137,9 @@ impl ChainStats {
         )?;
 
         let aligned_bp = chain.blocks.iter().map(|block| u64::from(block.size)).sum();
-        let target_span = u64::from(chain.reference_end - chain.reference_start);
+        let reference_span = u64::from(chain.reference_end - chain.reference_start);
         let query_span = u64::from(chain.query_end - chain.query_start);
-        let mut target_gap_bp = 0u64;
+        let mut reference_gap_bp = 0u64;
         let mut query_gap_bp = 0u64;
         let mut largest_gap = 0u64;
 
@@ -148,15 +148,15 @@ impl ChainStats {
             .iter()
             .take(chain.blocks.len().saturating_sub(1))
         {
-            let target_gap = u64::from(block.gap_reference);
+            let reference_gap = u64::from(block.gap_reference);
             let query_gap = u64::from(block.gap_query);
-            target_gap_bp += target_gap;
+            reference_gap_bp += reference_gap;
             query_gap_bp += query_gap;
-            self.largest_target_gap = self.largest_target_gap.max(target_gap);
+            self.largest_reference_gap = self.largest_reference_gap.max(reference_gap);
             self.largest_query_gap = self.largest_query_gap.max(query_gap);
-            largest_gap = largest_gap.max(target_gap).max(query_gap);
-            match (target_gap > 0, query_gap > 0) {
-                (true, false) => self.target_only_gap_events += 1,
+            largest_gap = largest_gap.max(reference_gap).max(query_gap);
+            match (reference_gap > 0, query_gap > 0) {
+                (true, false) => self.reference_only_gap_events += 1,
                 (false, true) => self.query_only_gap_events += 1,
                 (true, true) => self.dual_gap_events += 1,
                 (false, false) => {}
@@ -166,9 +166,9 @@ impl ChainStats {
         self.chains += 1;
         self.blocks += chain.blocks.len() as u64;
         self.aligned_pair_bp += aligned_bp;
-        self.target_span_bp += target_span;
+        self.reference_span_bp += reference_span;
         self.query_span_bp += query_span;
-        self.target_gap_bp += target_gap_bp;
+        self.reference_gap_bp += reference_gap_bp;
         self.query_gap_bp += query_gap_bp;
         self.score_sum += i128::from(chain.score);
         self.largest_chain_aligned_bp = self.largest_chain_aligned_bp.max(aligned_bp);
@@ -186,7 +186,7 @@ impl ChainStats {
             }
         }
 
-        self.targets
+        self.references
             .entry(chain.reference_name.clone())
             .or_default()
             .chain_summaries
@@ -194,10 +194,10 @@ impl ChainStats {
                 id: chain.id,
                 score: chain.score,
                 aligned_bp,
-                target_span,
+                reference_span,
                 query_span,
                 blocks: chain.blocks.len() as u64,
-                target_gap_bp,
+                reference_gap_bp,
                 query_gap_bp,
                 largest_gap,
             });
@@ -211,24 +211,30 @@ impl ChainStats {
         self.median_chain_aligned_bp = median_u64(&self.chain_aligned_bps);
         self.median_blocks_per_chain = median_u64(&self.chain_block_counts);
 
-        for target in self.targets.values_mut() {
-            target.finish();
+        for reference in self.references.values_mut() {
+            reference.finish();
         }
-        self.median_target_top1_share =
-            median_f64(self.targets.values().map(|target| target.top1_share));
-        self.median_target_top3_share =
-            median_f64(self.targets.values().map(|target| target.top3_share));
-        self.median_target_chains_90 = median_u64(
-            &self
-                .targets
+        self.median_reference_top1_share = median_f64(
+            self.references
                 .values()
-                .map(|target| target.chains_90)
+                .map(|reference| reference.top1_share),
+        );
+        self.median_reference_top3_share = median_f64(
+            self.references
+                .values()
+                .map(|reference| reference.top3_share),
+        );
+        self.median_reference_chains_90 = median_u64(
+            &self
+                .references
+                .values()
+                .map(|reference| reference.chains_90)
                 .collect::<Vec<_>>(),
         );
-        self.max_target_chains_90 = self
-            .targets
+        self.max_reference_chains_90 = self
+            .references
             .values()
-            .map(|target| target.chains_90)
+            .map(|reference| reference.chains_90)
             .max()
             .unwrap_or(0);
     }
@@ -284,7 +290,7 @@ pub(crate) fn validate_chain(chain: &OwnedChain, offset: usize) -> Result<(), Cl
     if chain.reference_strand != Strand::Plus {
         return Err(format_error(
             offset,
-            "chain target strand must be + for canonical chain coordinates",
+            "chain reference strand must be + for canonical chain coordinates",
         ));
     }
     if chain.reference_start >= chain.reference_end || chain.query_start >= chain.query_end {
@@ -338,12 +344,16 @@ fn write_stats<W: Write>(
     writeln!(writer, "GENERAL")?;
     writeln!(writer, "chains\t{}", stats.chains)?;
     writeln!(writer, "blocks\t{}", stats.blocks)?;
-    writeln!(writer, "target_sequences\t{}", stats.target_sizes.len())?;
+    writeln!(
+        writer,
+        "reference_sequences\t{}",
+        stats.reference_sizes.len()
+    )?;
     writeln!(writer, "query_sequences\t{}", stats.query_sizes.len())?;
 
     writeln!(writer, "\nALIGNMENT")?;
     writeln!(writer, "aligned_pair_bp\t{}", stats.aligned_pair_bp)?;
-    writeln!(writer, "target_span_bp\t{}", stats.target_span_bp)?;
+    writeln!(writer, "reference_span_bp\t{}", stats.reference_span_bp)?;
     writeln!(writer, "query_span_bp\t{}", stats.query_span_bp)?;
 
     writeln!(writer, "\nCONTINUITY")?;
@@ -366,32 +376,32 @@ fn write_stats<W: Write>(
     )?;
     writeln!(
         writer,
-        "median_target_top1_share\t{}",
-        percent(stats.median_target_top1_share)
+        "median_reference_top1_share\t{}",
+        percent(stats.median_reference_top1_share)
     )?;
     writeln!(
         writer,
-        "median_target_top3_share\t{}",
-        percent(stats.median_target_top3_share)
+        "median_reference_top3_share\t{}",
+        percent(stats.median_reference_top3_share)
     )?;
     writeln!(
         writer,
-        "median_target_chains_to_90pct\t{:.1}",
-        stats.median_target_chains_90
+        "median_reference_chains_to_90pct\t{:.1}",
+        stats.median_reference_chains_90
     )?;
     writeln!(
         writer,
-        "max_target_chains_to_90pct\t{}",
-        stats.max_target_chains_90
+        "max_reference_chains_to_90pct\t{}",
+        stats.max_reference_chains_90
     )?;
 
     writeln!(writer, "\nGAPS")?;
-    writeln!(writer, "target_gap_bp\t{}", stats.target_gap_bp)?;
+    writeln!(writer, "reference_gap_bp\t{}", stats.reference_gap_bp)?;
     writeln!(writer, "query_gap_bp\t{}", stats.query_gap_bp)?;
     writeln!(
         writer,
-        "target_only_gap_events\t{}",
-        stats.target_only_gap_events
+        "reference_only_gap_events\t{}",
+        stats.reference_only_gap_events
     )?;
     writeln!(
         writer,
@@ -399,7 +409,11 @@ fn write_stats<W: Write>(
         stats.query_only_gap_events
     )?;
     writeln!(writer, "dual_gap_events\t{}", stats.dual_gap_events)?;
-    writeln!(writer, "largest_target_gap\t{}", stats.largest_target_gap)?;
+    writeln!(
+        writer,
+        "largest_reference_gap\t{}",
+        stats.largest_reference_gap
+    )?;
     writeln!(writer, "largest_query_gap\t{}", stats.largest_query_gap)?;
 
     writeln!(writer, "\nSTRAND")?;
@@ -421,29 +435,29 @@ fn write_stats<W: Write>(
     )?;
 
     if by_sequence {
-        writeln!(writer, "\nBY TARGET")?;
+        writeln!(writer, "\nBY REFERENCE")?;
         writeln!(
             writer,
-            "target\tchains\taligned_bp\ttop1_share\ttop3_share\tchains_to_50pct\tchains_to_90pct\tchains_to_95pct\tchain_n50"
+            "reference\tchains\taligned_bp\ttop1_share\ttop3_share\tchains_to_50pct\tchains_to_90pct\tchains_to_95pct\tchain_n50"
         )?;
-        for (name, target) in &stats.targets {
+        for (name, reference) in &stats.references {
             writeln!(
                 writer,
                 "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 String::from_utf8_lossy(name),
-                target.chain_count(),
-                target.total_aligned_bp,
-                percent(target.top1_share),
-                percent(target.top3_share),
-                target.chains_50,
-                target.chains_90,
-                target.chains_95,
-                target.chain_n50
+                reference.chain_count(),
+                reference.total_aligned_bp,
+                percent(reference.top1_share),
+                percent(reference.top3_share),
+                reference.chains_50,
+                reference.chains_90,
+                reference.chains_95,
+                reference.chain_n50
             )?;
         }
-        for (name, target) in &stats.targets {
+        for (name, reference) in &stats.references {
             writeln!(writer, "\nTOP CHAINS\t{}", String::from_utf8_lossy(name))?;
-            write_top_chains(writer, &target.chain_summaries, top)?;
+            write_top_chains(writer, &reference.chain_summaries, top)?;
         }
     }
     Ok(())
@@ -456,7 +470,7 @@ pub(crate) fn write_top_chains<W: Write>(
 ) -> Result<(), CliError> {
     writeln!(
         writer,
-        "rank\tchain_id\tscore\taligned_bp\ttarget_span\tquery_span\tblocks\tdensity\ttarget_gap_bp\tquery_gap_bp\tlargest_gap"
+        "rank\tchain_id\tscore\taligned_bp\treference_span\tquery_span\tblocks\tdensity\treference_gap_bp\tquery_gap_bp\tlargest_gap"
     )?;
     for (index, chain) in chains.iter().take(top).enumerate() {
         writeln!(
@@ -466,11 +480,11 @@ pub(crate) fn write_top_chains<W: Write>(
             chain.id,
             chain.score,
             chain.aligned_bp,
-            chain.target_span,
+            chain.reference_span,
             chain.query_span,
             chain.blocks,
-            percent(ratio(chain.aligned_bp, chain.target_span)),
-            chain.target_gap_bp,
+            percent(ratio(chain.aligned_bp, chain.reference_span)),
+            chain.reference_gap_bp,
             chain.query_gap_bp,
             chain.largest_gap
         )?;
@@ -561,33 +575,40 @@ mod tests {
         assert_eq!(stats.chains, 2);
         assert_eq!(stats.blocks, 5);
         assert_eq!(stats.aligned_pair_bp, 50);
-        assert_eq!((stats.target_gap_bp, stats.query_gap_bp), (6, 8));
-        assert_eq!(stats.target_only_gap_events, 1);
+        assert_eq!((stats.reference_gap_bp, stats.query_gap_bp), (6, 8));
+        assert_eq!(stats.reference_only_gap_events, 1);
         assert_eq!(stats.query_only_gap_events, 1);
         assert_eq!(stats.dual_gap_events, 1);
-        assert_eq!((stats.largest_target_gap, stats.largest_query_gap), (4, 5));
+        assert_eq!(
+            (stats.largest_reference_gap, stats.largest_query_gap),
+            (4, 5)
+        );
         assert_eq!((stats.plus_chains, stats.minus_chains), (1, 1));
         assert_eq!((stats.plus_aligned_bp, stats.minus_aligned_bp), (40, 10));
     }
 
     #[test]
-    fn computes_n50_and_target_concentration_from_aligned_bp() {
+    fn computes_n50_and_reference_concentration_from_aligned_bp() {
         let stats = analyze_text(
             "chain 4 chrN 1000 + 0 40 q1 1000 + 0 40 1\n40\n\n\
              chain 3 chrN 1000 + 100 130 q1 1000 + 100 130 2\n30\n\n\
              chain 2 chrN 1000 + 200 220 q1 1000 + 200 220 3\n20\n\n\
              chain 1 chrN 1000 + 300 310 q1 1000 + 300 310 4\n10\n\n",
         );
-        let target = stats.targets.get(b"chrN".as_slice()).expect("target");
+        let reference = stats.references.get(b"chrN".as_slice()).expect("reference");
 
         assert_eq!((stats.chain_aligned_n50, stats.chain_aligned_l50), (30, 2));
         assert_eq!(stats.median_chain_aligned_bp, 25.0);
-        assert!((target.top1_share - 0.4).abs() < f64::EPSILON);
-        assert!((target.top3_share - 0.9).abs() < f64::EPSILON);
+        assert!((reference.top1_share - 0.4).abs() < f64::EPSILON);
+        assert!((reference.top3_share - 0.9).abs() < f64::EPSILON);
         assert_eq!(
-            (target.chains_50, target.chains_90, target.chains_95),
+            (
+                reference.chains_50,
+                reference.chains_90,
+                reference.chains_95
+            ),
             (2, 3, 4)
         );
-        assert_eq!(target.chain_n50, 30);
+        assert_eq!(reference.chain_n50, 30);
     }
 }
