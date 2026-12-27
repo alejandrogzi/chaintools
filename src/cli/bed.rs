@@ -687,6 +687,31 @@ mod tests {
     }
 
     #[test]
+    fn reference_on_minus_is_turned_with_its_own_size() {
+        let chain = TWO_BLOCK_CHAIN.replace("1000 +", "1000 -");
+        let (stdout, _) = run_ok(vec![arg("--side"), arg("reference")], chain.as_bytes());
+        assert_eq!(
+            String::from_utf8(stdout).unwrap(),
+            "chr1\t840\t900\tchain_7\t0\t-\t840\t900\t0,0,0\t2\t30,20,\t0,40,\n"
+        );
+    }
+
+    #[test]
+    fn sorting_uses_the_turned_places() {
+        // In the chain headers the first starts before the second, on the forward strand after it.
+        let chains = format!(
+            "{TWO_BLOCK_CHAIN}\n{}",
+            TWO_BLOCK_CHAIN.replace("500 - 10 65 7", "500 - 110 165 8")
+        );
+        let args = ["--side", "query", "--type", "3", "--sort-by", "coordinate"];
+        let (stdout, _) = run_ok(args.into_iter().map(arg).collect(), chains.as_bytes());
+        assert_eq!(
+            String::from_utf8(stdout).unwrap(),
+            "qry1\t335\t390\nqry1\t435\t490\n"
+        );
+    }
+
+    #[test]
     fn spanned_bed12_emits_one_block() {
         let (stdout, _) = run_ok(
             vec![arg("--side"), arg("reference"), arg("--spanned")],
