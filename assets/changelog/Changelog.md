@@ -129,6 +129,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`bed --side query` writes chains on `-` where they are on the forward strand**, as
+  BED asks for and as `coverage --side query` counts them. It wrote the coordinates of
+  the chain header, which count from the end of the sequence. The strand column stays
+  `-`; chains on `+` and `--side reference` are as before.
 - `--threads` had no effect; it now sets the number of threads.
 - **An output that is one of the inputs is an error for every command.** Up to
   0.0.14 `convert` emptied a genome that was named as output too, `antirepeat` and

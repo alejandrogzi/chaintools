@@ -56,7 +56,7 @@ pub struct BedArgs {
         long = "side",
         value_name = "SIDE",
         value_enum,
-        help = "Chain side to project into BED coordinates"
+        help = "Chain side to write, in coordinates of its forward strand"
     )]
     side: BedSide,
 
@@ -360,6 +360,10 @@ fn chain_to_gene(
     } else {
         side_blocks(header, blocks, args.side)?
     };
+    let (block_starts, block_ends) = match strand {
+        Strand::Plus => (block_starts, block_ends),
+        Strand::Minus => forward_blocks(header, args.side, block_starts, block_ends)?,
+    };
     // A chain can begin or end in a gap, but the blocks of a BED line are at its ends.
     let start = block_starts.first().map_or(start, |first| *first);
     let end = block_ends.last().map_or(end, |last| *last);
@@ -381,6 +385,30 @@ fn chain_to_gene(
     record.set_block_ends(Some(block_ends));
 
     Ok(record)
+}
+
+/// The blocks of a side on `-`, from the start of its sequence. A chain counts them from the
+/// end of it, so the last block becomes the first.
+fn forward_blocks(
+    header: &OwnedChainHeader,
+    side: BedSide,
+    starts: Vec<u64>,
+    ends: Vec<u64>,
+) -> Result<(Vec<u64>, Vec<u64>), CliError> {
+    let size = u64::from(match side {
+        BedSide::Reference => header.reference_size,
+        BedSide::Query => header.query_size,
+    });
+    let turn = |mut places: Vec<u64>| -> Result<Vec<u64>, CliError> {
+        places.reverse();
+        for place in &mut places {
+            *place = size.checked_sub(*place).ok_or_else(|| {
+                format_error(header.offset, "chain side span exceeds its sequence size")
+            })?;
+        }
+        Ok(places)
+    };
+    Ok((turn(ends)?, turn(starts)?))
 }
 
 fn chain_name(args: &BedArgs, header: &OwnedChainHeader) -> Vec<u8> {
@@ -628,7 +656,7 @@ mod tests {
     }
 
     #[test]
-    fn query_bed12_uses_chain_header_coordinates_and_strand() {
+    fn query_bed12_counts_from_the_forward_strand() {
         let (stdout, _) = run_ok(
             vec![arg("--side"), arg("query")],
             TWO_BLOCK_CHAIN.as_bytes(),
@@ -636,8 +664,26 @@ mod tests {
 
         assert_eq!(
             String::from_utf8(stdout).unwrap(),
-            "qry1\t10\t65\tchain_7\t0\t-\t10\t65\t0,0,0\t2\t20,30,\t0,25,\n"
+            "qry1\t435\t490\tchain_7\t0\t-\t435\t490\t0,0,0\t2\t30,20,\t0,35,\n"
         );
+    }
+
+    #[test]
+    fn query_on_minus_is_turned_as_a_span_and_must_fit_its_sequence() {
+        let args = || vec![arg("--side"), arg("query"), arg("--spanned")];
+        let (stdout, _) = run_ok(args(), TWO_BLOCK_CHAIN.as_bytes());
+        assert_eq!(
+            String::from_utf8(stdout).unwrap(),
+            "qry1\t435\t490\tchain_7\t0\t-\t435\t490\t0,0,0\t1\t55,\t0,\n"
+        );
+
+        let plus = TWO_BLOCK_CHAIN.replace("500 -", "500 +");
+        let (stdout, _) = run_ok(args(), plus.as_bytes());
+        assert!(stdout.starts_with(b"qry1\t10\t65\t"));
+
+        let short = TWO_BLOCK_CHAIN.replace("500 -", "64 -");
+        let error = run_err(args(), short.as_bytes()).to_string();
+        assert!(error.contains("exceeds its sequence size"), "{error}");
     }
 
     #[test]
@@ -705,7 +751,7 @@ mod tests {
 
         assert_eq!(
             String::from_utf8(stdout).unwrap(),
-            "qry1\t10\t65\tchr1_7_60\t0\t-\n"
+            "qry1\t435\t490\tchr1_7_60\t0\t-\n"
         );
     }
 
