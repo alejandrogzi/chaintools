@@ -500,6 +500,13 @@ fn guarded<T>(work: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
     })
 }
 
+fn cut_off() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::UnexpectedEof,
+        "cut off: the block or table that ends such a file is missing",
+    )
+}
+
 fn ended() -> io::Error {
     io::Error::other("the threads that compress or read have ended")
 }
@@ -740,18 +747,9 @@ impl Feed {
                 self.give(text, |feed| feed.work.send((feed.n, text, piece)).is_ok())?;
             }
             if cut == held.len() && ended {
-                let cut_off = || {
-                    io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "cut off: the block or table that ends such a file is missing",
-                    )
-                };
                 return if closed { Ok(()) } else { Err(cut_off()) };
             }
-            // The table of a very large file is long too, and has to be seen as a whole.
-            let is_long = format == Format::Zstd
-                && held.len() - cut > LONGEST as usize
-                && !held[cut..].starts_with(&TABLE);
+            let is_long = format == Format::Zstd && held.len() - cut > LONGEST as usize;
             if other || ended || is_long {
                 // Not in small blocks or frames, or cut off: the usual readers, which also say what
                 // is wrong.
@@ -767,8 +765,18 @@ impl Feed {
                         // Only this frame: those behind it can be short again, and say whether
                         // the file is whole.
                         let mut rest = io::Cursor::new(&held[cut..]).chain(&mut from);
-                        let frame = zstd::stream::read::Decoder::with_buffer(&mut rest)?;
-                        self.stream(frame.single_frame())?;
+                        if is_long && held[cut..].starts_with(&TABLE) {
+                            // The table of a very large file is long too. Only its end is looked at.
+                            let (mut head, mut last) = ([0; 8], [0; 4]);
+                            rest.read_exact(&mut head)?;
+                            let length = u64::from(word(&head[4..])) - last.len() as u64;
+                            io::copy(&mut rest.by_ref().take(length), &mut io::sink())?;
+                            rest.read_exact(&mut last).map_err(|_| cut_off())?;
+                            closed |= last == SEEKABLE;
+                        } else {
+                            let frame = zstd::stream::read::Decoder::with_buffer(&mut rest)?;
+                            self.stream(frame.single_frame())?;
+                        }
                         cut += rest.get_ref().0.position() as usize;
                         (first, enough) = (false, true);
                     }

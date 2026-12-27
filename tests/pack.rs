@@ -201,6 +201,12 @@ fn a_file_that_promises_a_seek_table_has_it() {
         &[&start, MORE, &long_table, &start, MORE],
         "behind a long table",
     );
+    let shorter = &long_table[..long_table.len() - 1];
+    cut(&[&start, MORE, shorter], "within a long table");
+    cut(
+        &[&start, MORE, shorter, b"x"],
+        "a long frame that is no table",
+    );
     for (what, next, text) in [
         ("a short frame", sized(short), short),
         (
