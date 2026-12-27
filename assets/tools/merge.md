@@ -53,4 +53,4 @@ Notes:
 - unsorted merge preserves input text order and only inserts record separators when needed between files
 - sorted merge preserves metadata lines, then emits sorted chains
 - sorted merge deduplicates metadata lines at the byte level: an identical metadata line appearing in more than one input (e.g. files produced by a previous split) is emitted once, in first-seen order
-- `--max-gb <GB>` controls the in-memory working set for sorted merge and defaults to `8`
+- `--max-gb <GB>` controls the in-memory working set for sorted merge and defaults to `16`
