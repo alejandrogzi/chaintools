@@ -73,16 +73,6 @@ chaintools = { version = "0.0.15", features = ["mmap", "gzip", "zstd", "parallel
 
 The features `gzip`, `zstd` and `table` build C libraries (libdeflate, zstd) and need a C compiler.
 
-## Chains by way of a third genome
-
-With the chains from A to B and from B to C, `compose` makes those from A to C, without another alignment:
-
-```bash
-chaintools compose mm10.mm39.chain mm39.hg38.chain -o mm10.hg38.chain
-```
-
-See [its page](https://github.com/alejandrogzi/chaintools/blob/master/assets/tools/compose.md) for the rules, and for `--score`.
-
 ## Benchmarks
 
 <div align="center">
