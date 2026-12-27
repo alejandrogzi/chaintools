@@ -15,8 +15,8 @@ use std::path::Path;
 use chaintools::seq::align::{Genomes, KENT_MAX_GAP, MafRow, write_maf_block};
 use chaintools::seq::genome::Genome;
 use chaintools::table::{
-    Layer, NetInfo, NetLayerReader, Part, Place, Places, Store, Table, TableReader, Writer,
-    layer_file, read_net_info,
+    Layer, NetInfo, NetLayerReader, Part, Place, Places, SegmentBuf, Store, Table, TableReader,
+    Writer, layer_file, read_net_info,
 };
 use chaintools::{Block, ChainError, OwnedChain, Strand, StreamItem, StreamingReader, cut_chain};
 use common::Dir;
@@ -150,6 +150,123 @@ fn the_maf_is_that_of_the_ucsc_programs() {
     }
     assert!(text == wanted, "from the library");
     assert_eq!(levels, BTreeSet::from([1, 2]));
+}
+
+/// `netools subset --split-on-rbest` keeps a gap in which it cuts at the end of a part,
+/// before a block of 0 bases. The net layer has it, but no alignment made of it does.
+/// Other chains that end like this are written as `chainToAxt` writes them.
+#[test]
+fn no_alignment_of_the_net_layer_ends_in_a_gap() {
+    let dir = data("net-end-gap");
+    // Where each begins, its strand, its blocks, and these without the end.
+    let parts = [
+        (10, '+', "40\t10\t0\n0", "40"),
+        (60, '-', "20\t0\t2\n18\t2\t2\n0", "20\t0\t2\n18"),
+        (100, '-', "30\t0\t7\n0", "30"),
+        (130, '+', "10\t3\t0\n0\t0\t2\n0\t5\t0\n0", "10"),
+        (200, '-', "25\t150\t0\n0", "25"),
+        (400, '+', "0\t4\t0\n20", "0\t4\t0\n20"),
+        (500, '+', "0\t4\t0\n0", ""),
+    ];
+    let mut info = "#chain\tid\tnet_level\tsyn_class\tis_rbest\tfill_score\n".to_owned();
+    let (mut whole, mut ended) = (String::new(), String::new());
+    for (n, (start, strand, blocks, bases)) in parts.into_iter().enumerate() {
+        for (text, blocks) in [(&mut whole, blocks), (&mut ended, bases)] {
+            let sum = |gap: usize| -> u32 {
+                let numbers = blocks.lines().map(|line| line.split('\t'));
+                let mut both = numbers.map(|mut all| (all.next(), all.nth(gap)));
+                both.try_fold(0, |sum, (size, gap)| {
+                    let gap = gap.map_or(0, |gap| gap.parse().unwrap());
+                    Some(sum + size?.parse::<u32>().unwrap() + gap)
+                })
+                .unwrap()
+            };
+            let (r, q) = (start + sum(0), start + sum(1));
+            if !blocks.is_empty() {
+                writeln!(
+                    text,
+                    "chain 90 chrUn_x 3000 + {start} {r} chr1 3000 {strand} {start} {q} {n}\n{blocks}\n"
+                )
+                .unwrap();
+            }
+        }
+        writeln!(info, "{n}\t{n}\t1\ttop\t1\t90").unwrap();
+    }
+    let write = |name: &str, text: &str| fs::write(dir.0.join(name), text).unwrap();
+    write("whole.chain", &whole);
+    write("ended.chain", &ended);
+    write("whole.tsv", &info);
+    write("all.bed", "chrUn_x\t0\t3000\n");
+    dir.done(
+        "convert --to table --layer net --net-info whole.tsv --species b -c whole.chain -o store",
+        None,
+    );
+    dir.done(
+        "convert --to table --species b -c whole.chain -o store",
+        None,
+    );
+
+    let ends_in_gap = |text: &[u8]| {
+        let text = String::from_utf8(text.to_vec()).unwrap();
+        let rows = text.lines().filter(|line| line.starts_with("s "));
+        let cigars = text.lines().filter(|line| line.contains("\tcg:Z:"));
+        let cigars = cigars.map(|line| line.split('\t').find(|field| field.starts_with("cg")));
+        rows.filter(|row| row.ends_with('-')).count()
+            + cigars
+                .filter(|cigar| cigar.unwrap().ends_with(['I', 'D']))
+                .count()
+    };
+    for (format, in_file) in [
+        // The part without a base has a row of the reference alone.
+        ("maf", 5),
+        ("maf --sort-reference --score-blocks", 5),
+        ("maf --kent-compat", 4),
+        ("paf", 5),
+    ] {
+        for places in ["", " --region chrUn_x", " --bed all.bed"] {
+            let made = |from: &str| {
+                dir.done(
+                    &format!("convert --to {format}{places} {GENOMES} {from}"),
+                    None,
+                )
+            };
+            let layer = made("--layer net --species b -c store");
+            assert_eq!(ends_in_gap(&layer), 0, "{format}{places}");
+            assert!(layer == made("-c ended.chain"), "{format}{places}");
+            let file = made("-c whole.chain");
+            assert_eq!(ends_in_gap(&file), in_file, "{format}{places}");
+            assert!(file == made("--species b -c store"), "{format}{places}");
+        }
+    }
+    let back = dir.done("convert --to chain --layer net --species b -c store", None);
+    assert_eq!(String::from_utf8(back).unwrap(), whole);
+
+    // The same from the library, in new buffers and in the same one again.
+    let genomes = ["r.2bit", "q.2bit"].map(|name| Genome::open(dir.0.join(name)).unwrap());
+    let genomes = Genomes {
+        reference: &genomes[0],
+        query: &genomes[1],
+    };
+    let at = place("chrUn_x", 0, 3000);
+    let net = NetLayerReader::of_species(&dir.0.join("store"), "b").unwrap();
+    for max_gap in [None, Some(KENT_MAX_GAP)] {
+        let segments = || net.segments(vec![at.clone()], genomes, max_gap);
+        let all: Vec<_> = segments().map(Result::unwrap).collect();
+        assert_eq!(all.len(), 6);
+        assert!(all.iter().all(|segment| {
+            !segment.reference_row.ends_with(b"-") && !segment.query_row.ends_with(b"-")
+        }));
+        let (mut again, mut buffer) = (segments(), SegmentBuf::default());
+        for segment in &all {
+            again.next_into(&mut buffer).unwrap().unwrap();
+            assert_eq!(buffer, *segment);
+        }
+        assert!(again.next_into(&mut buffer).is_none());
+    }
+    let pieces = net.pieces(&at).unwrap();
+    let pieces: Vec<_> = pieces.into_iter().map(|(chain, _)| chain.blocks).collect();
+    let wanted = chains(ended.as_bytes()).into_iter();
+    assert_eq!(pieces, wanted.map(|chain| chain.blocks).collect::<Vec<_>>());
 }
 
 /// No two chains of a net begin at one place, but those of other files can.

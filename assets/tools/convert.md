@@ -99,6 +99,15 @@ chaintools convert --to maf --kent-compat -c net.chain -r hg38.2bit -q mm39.2bit
 
 `netToAxt` passes on the lines of the net that start with `#`. The [net layer](#the-net-layer) has them, so they are in the MAF file too. A chain file does not have them: then only the blocks are the same, and the whole file if the net has no such lines.
 
+A chain can end in a gap, with a last block of 0 bases behind it: `netools subset --split-on-rbest` leaves the gap in which it cuts at the end of the part before. What is written of it depends on the source, for MAF and PAF and in all modes:
+
+| Source | The gap at the end |
+|:---|:---|
+| The [net layer](#the-net-layer) of a table | Is left out: every alignment ends with a base |
+| A chain file, or the table of all chains | Is written if only one side has it, as by `chainToAxt` and `netToAxt`, in a row that ends in `-`; not if `--region` or `--bed` cuts the chain |
+
+So make the MAF for `multiz` from the net layer, or from chains without `--split-on-rbest`.
+
 ## PAF
 
 A line for each segment, as `lastz --format=paf:wfmash` writes them: 12 columns, then `AS:i:` (score, HOXD70), `cg:Z:` (with `=`, `X`, `I`, `D`) and `ci:i:` (id of the chain).
@@ -172,7 +181,7 @@ The table has the columns above, with a "chain" for each part, and four more:
 
 `id` is that of the chain, so parts of one chain share it. Two parts with the same base of the reference are an error, and so is a file whose lines are not those of the chains.
 
-A part has the flag `is_rbest` as a whole: for hg38 and mm39 all flagged bases are in the reciprocal best chains, and 0.5 % of the bases of these are in parts without the flag. With `--split-on-rbest` netools also cuts where that changes, so that the flag says it of every base. But the gaps at such cuts are then in no part, and `query`, MAF and projection show nothing there instead of a gap. For the reciprocal best alignments themselves, make a net layer from their own net and chains, in another store:
+A part has the flag `is_rbest` as a whole: for hg38 and mm39 all flagged bases are in the reciprocal best chains, and 0.5 % of the bases of these are in parts without the flag. With `--split-on-rbest` netools also cuts where that changes, so that the flag says it of every base. A gap at such a cut belongs to the part before it, so that `query` and the projection know of it; the alignments in MAF and PAF [end before it](#maf). For the reciprocal best alignments themselves, make a net layer from their own net and chains, in another store:
 
 ```bash
 netools subset hg38.mm39.rbest.net hg38.mm39.rbest.chain --split-on-insert \

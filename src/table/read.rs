@@ -25,7 +25,7 @@ use super::{
     COMMENTS_KEY, FOOTER_KEY, LAYER_KEY, Layer, NET_COMMENTS_KEY, NetInfo, Place, Places, SUMS_KEY,
     SynClass, VERSION, VERSION_KEY, at, damaged, footer_sum, schema, table_error, tile_of,
 };
-use crate::model::cut::Cut;
+use crate::model::cut::{Cut, without_end_gap};
 use crate::{Block, ChainError, OwnedChain, Strand};
 
 /// The columns of a table, in their order. The last four are only in the net layer.
@@ -478,11 +478,19 @@ impl Chains {
     /// The part of the chain at place `n` in a stretch of the reference, as
     /// [`cut_chain`](crate::cut_chain) gives it. The chains have to be those that
     /// [`Table::chains_at`] found for places with this stretch.
+    ///
+    /// In a net layer the whole of a part also ends at its last base, as it does if it is
+    /// cut: a gap behind that says what the net has there, but it is no alignment.
+    /// [`Chains::get`] gives the part with it.
     pub fn cut(&self, n: usize, window: Range<u32>) -> Result<Option<OwnedChain>, ChainError> {
         let chain = self.header(n);
         let (start, end) = (chain.reference_start, chain.reference_end);
         if window.start <= start && end <= window.end {
-            return self.get(n).map(Some);
+            let whole = self.get(n)?;
+            return Ok(match self.net(n) {
+                Some(_) => without_end_gap(whole),
+                None => Some(whole),
+            });
         }
         let from = window.start.max(start);
         let to = window.end.min(end);

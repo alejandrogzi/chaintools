@@ -135,7 +135,7 @@ impl NetLayerReader {
     }
 
     /// The parts of chains that the net uses at a place, cut to it, in the order of
-    /// the net.
+    /// the net. None ends in a gap.
     pub fn pieces(&self, place: &Place) -> Result<Vec<(OwnedChain, NetInfo)>, ChainError> {
         let wrong = || table_error(self.table().path(), "it is no net layer");
         let parts = self.reader.parts(place)?.into_iter();

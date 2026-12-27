@@ -147,15 +147,8 @@ impl Cut {
     }
 
     /// The part of `chain` that the blocks are of.
-    pub(crate) fn done(mut self, chain: &OwnedChain) -> Option<OwnedChain> {
-        while self.blocks.last()?.size == 0 {
-            self.blocks.pop();
-            let last = self.blocks.last_mut()?;
-            self.reference.end -= last.gap_reference;
-            self.query.end -= last.gap_query;
-            (last.gap_reference, last.gap_query) = (0, 0);
-        }
-        Some(OwnedChain {
+    pub(crate) fn done(self, chain: &OwnedChain) -> Option<OwnedChain> {
+        without_end_gap(OwnedChain {
             reference_name: chain.reference_name.clone(),
             query_name: chain.query_name.clone(),
             reference_start: self.reference.start,
@@ -166,6 +159,19 @@ impl Cut {
             ..*chain
         })
     }
+}
+
+/// Ends a chain at its last base: without blocks of 0 bases there, and the gaps before
+/// them. `None` if it has no base.
+pub(crate) fn without_end_gap(mut chain: OwnedChain) -> Option<OwnedChain> {
+    while chain.blocks.last()?.size == 0 {
+        chain.blocks.pop();
+        let last = chain.blocks.last_mut()?;
+        chain.reference_end -= last.gap_reference;
+        chain.query_end -= last.gap_query;
+        (last.gap_reference, last.gap_query) = (0, 0);
+    }
+    Some(chain)
 }
 
 #[cfg(test)]

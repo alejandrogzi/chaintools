@@ -717,7 +717,9 @@ pub fn convert_source(
             if places.is_none() && !sorts {
                 let chains = table.chains()?;
                 return output.stream(out, |add| {
-                    (0..chains.len()).try_for_each(|n| add(chains.get(n)?))
+                    let whole = 0..u32::MAX;
+                    (0..chains.len())
+                        .try_for_each(|n| chains.cut(n, whole.clone())?.map_or(Ok(()), &mut *add))
                 });
             }
             let places = match places {
