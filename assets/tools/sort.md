@@ -54,7 +54,7 @@ Sort chain records from a chain file or standard input.
 - `--sort-by reference`: sort by reference name, then reference start. The old name `target` still works.
 - `--sort-by query`: sort by query name, then query start.
 - `--max-gb <GB>`: spill sorted runs to temporary files when the in-memory
-  working set grows past this limit. The default is `8`.
+  working set grows past this limit. The default is `16`.
 
 ## Renaming
 

@@ -28,7 +28,11 @@
 
 # chaintools compose
 
-Makes chains from A to C of chains from A to B and chains from B to C, for example human to mouse of human to rat and rat to mouse.
+Makes chains by way of a third genome: from A to C, out of those from A to B and from B to C, without another alignment. For example, mm10 to hg38 by way of mm39:
+
+```bash
+chaintools compose mm10.mm39.chain mm39.hg38.chain -o mm10.hg38.chain
+```
 
 ## Usage
 
