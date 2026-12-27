@@ -135,8 +135,8 @@ mean_score_per_chain	50.00
 
 Every chain is validated before it is counted: the reference strand must be `+`,
 spans must be non-empty and fit inside their sequence sizes, no block but the
-last may be empty, and block sizes plus gaps must account for both header spans
-exactly. A chain whose last block is empty ends in a gap, as `netools subset
---split-on-rbest` writes them: the gap counts, the block does not.
+first and the last may be empty, and block sizes plus gaps must account for both
+header spans exactly. A chain with an empty block there begins or ends in a gap, as
+`netools subset --split-on-rbest` writes them: the gap counts, the block does not.
 Conflicting sizes for the same sequence name anywhere in the input are fatal.
 A malformed chain aborts with a `format error` naming the byte offset.

@@ -122,8 +122,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`stats` and `compare` print `reference` instead of `target`** in the names of
   rows, columns and sections, like `reference_span_bp` and `BY REFERENCE`.
   Programs that read these names have to be adapted. The values are the same.
-- `stats`, `coverage` and `compare` take chains that end in a gap, before a last block
-  of 0 bases, as `netools subset --split-on-rbest` writes them.
+- `stats`, `coverage` and `compare` take chains that begin or end in a gap, next to a
+  block of 0 bases, as `netools subset --split-on-rbest` writes them. `bed` without
+  `--spanned` begins and ends such a chain with its bases; its BED12 was not valid.
 - Package and documentation versions bumped to `0.0.15`.
 
 ### Fixed

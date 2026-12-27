@@ -351,11 +351,13 @@ pub(crate) fn ensure_inputs_exist(
     Ok(())
 }
 
-/// Whether a block before the last one has no base. The last one can have none: then the
+/// Whether a block has no base that has to have one. The last one can have none: then the
 /// chain ends in a gap, as a part does that `netools subset --split-on-rbest` cut in one.
+/// So can the first, which `swap` makes of it on the other strand.
 pub(crate) fn has_empty_block(blocks: &[chaintools::Block]) -> bool {
-    let others = blocks.split_last().map_or(blocks, |(_, others)| others);
-    others.iter().any(|block| block.size == 0)
+    let is_empty = |block: &chaintools::Block| block.size == 0;
+    let inner = blocks.get(1..blocks.len().saturating_sub(1));
+    inner.is_some_and(|inner| inner.iter().any(is_empty)) || blocks.iter().all(is_empty)
 }
 
 /// Checks that a chain's block list accounts for exactly both header spans.

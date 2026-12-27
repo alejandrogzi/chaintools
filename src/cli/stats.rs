@@ -139,7 +139,7 @@ impl ChainStats {
         let aligned_bp = chain.blocks.iter().map(|block| u64::from(block.size)).sum();
         let reference_span = u64::from(chain.reference_end - chain.reference_start);
         let query_span = u64::from(chain.query_end - chain.query_start);
-        // A last block of 0 bases ends a gap, but aligns nothing.
+        // A block of 0 bases at an end is for the gap next to it, and aligns nothing.
         let blocks = chain.blocks.iter().filter(|block| block.size > 0).count() as u64;
         let mut reference_gap_bp = 0u64;
         let mut query_gap_bp = 0u64;

@@ -102,7 +102,7 @@ fn outputs_are_what_their_names_say_and_inputs_what_they_are() {
 /// `netools subset --split-on-rbest` ends a part in the gap in which it cut, with a last
 /// block of 0 bases. The gap counts there, the block does not.
 #[test]
-fn a_chain_can_end_in_a_gap_for_stats_coverage_and_compare() {
+fn a_chain_can_begin_or_end_in_a_gap() {
     let dir = Dir::new("end-gap");
     let write = |name: &str, first: &str| {
         let second = "chain 50 r 200 + 60 110 q 200 - 50 100 2\n50\n\n";
@@ -121,17 +121,27 @@ fn a_chain_can_end_in_a_gap_for_stats_coverage_and_compare() {
     fs::write(dir.0.join("in.bed"), bed).unwrap();
     let text = |args: &str| String::from_utf8(dir.done(args, None)).unwrap();
 
-    let stats = text("stats -c gap");
-    for line in [
-        "blocks\t2",
-        "aligned_pair_bp\t90",
-        "reference_span_bp\t100",
-        "median_blocks_per_chain\t1.0",
-        "reference_gap_bp\t10",
-        "query_gap_bp\t0",
-    ] {
-        assert!(stats.lines().any(|found| found == line), "{line}: {stats}");
-    }
+    let gaps = |name: &str| {
+        let stats = text(&format!("stats -c {name}"));
+        let value = |key: &str| {
+            let mut lines = stats.lines().filter_map(|line| line.split_once('\t'));
+            lines.find(|line| line.0 == key).unwrap().1.to_owned()
+        };
+        [
+            "blocks",
+            "aligned_pair_bp",
+            "reference_gap_bp",
+            "query_gap_bp",
+        ]
+        .map(value)
+    };
+    assert_eq!(gaps("gap"), ["2", "90", "10", "0"]);
+    assert_eq!(gaps("base"), ["2", "90", "0", "0"]);
+    let chains = text("stats -c gap --by-sequence");
+    assert!(
+        chains.contains("\t1\t40\t40\t50\t40\t1\t80.00%\t10\t0\t10\n"),
+        "{chains}"
+    );
     let coverage = "coverage --intervals in.bed --feature exon --chains";
     for side in ["reference", "query"] {
         let of = |name: &str| text(&format!("{coverage} {name} --side {side}"));
@@ -144,9 +154,28 @@ fn a_chain_can_end_in_a_gap_for_stats_coverage_and_compare() {
     assert!(wanted.contains("\nshared_pair_bp\t90\n"), "{wanted}");
     assert_eq!(no_gaps(&found), no_gaps(&wanted));
 
-    // An empty block at another place is an error still.
+    // The other way round it can begin in one.
+    dir.done("swap -c gap -o swapped", None);
+    let swapped = String::from_utf8(dir.text("swapped").1).unwrap();
+    assert!(swapped.contains("\n0\t0\t10\n40\n"), "{swapped}");
+    assert_eq!(gaps("swapped"), ["2", "90", "0", "10"]);
+    dir.done("swap -c base -o straight", None);
+    let found = compare("-a swapped -b straight");
+    let wanted = compare("-a straight -b straight");
+    assert_eq!(no_gaps(&found), no_gaps(&wanted));
+
+    // BED has the blocks at the ends of a line.
+    for side in ["reference", "query"] {
+        for (gap, base) in [("gap", "base"), ("swapped", "straight")] {
+            let bed = |name: &str| text(&format!("bed --side {side} -c {name}"));
+            assert_eq!(bed(gap), bed(base), "{side} of {gap}");
+        }
+    }
+    assert!(text("bed --side reference --spanned -c gap").starts_with("r\t10\t60\t"));
+
+    // An empty block at another place is an error still, and a chain without a base.
     for blocks in [
-        "0\t10\t0\n40",
+        "0\t50\t40\n0",
         "20\t10\t0\n0\t0\t0\n20",
         "20\t10\t0\n0\t0\t0\n20\t0\t0\n0",
     ] {

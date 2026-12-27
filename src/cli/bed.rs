@@ -355,17 +355,21 @@ fn chain_to_gene(
         ));
     }
 
+    let (block_starts, block_ends) = if args.spanned {
+        (vec![start], vec![end])
+    } else {
+        side_blocks(header, blocks, args.side)?
+    };
+    // A chain can begin or end in a gap, but the blocks of a BED line are at its ends.
+    let start = block_starts.first().map_or(start, |first| *first);
+    let end = block_ends.last().map_or(end, |last| *last);
+
     let mut record = GenePred::from_coords(chrom, start, end, Extras::new());
     record.set_name(Some(chain_name(args, header)));
     record.set_strand(Some(to_bed_strand(strand)));
     record.set_thick_start(Some(start));
     record.set_thick_end(Some(end));
 
-    let (block_starts, block_ends) = if args.spanned {
-        (vec![start], vec![end])
-    } else {
-        side_blocks(header, blocks, args.side)?
-    };
     let block_count = u32::try_from(block_starts.len()).map_err(|_| {
         format_error(
             header.offset,

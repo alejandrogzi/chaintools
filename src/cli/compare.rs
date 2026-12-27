@@ -284,23 +284,23 @@ fn canonicalize<R: BufRead>(
                     })?
                 }
             };
-            // Only the last block can have no base.
-            if size == 0 {
-                break;
+            // Without a base it is there for the gap next to it.
+            if size > 0 {
+                segments.push(Segment {
+                    key: MappingKey {
+                        reference,
+                        query,
+                        strand,
+                        diagonal,
+                    },
+                    start: u32::try_from(reference_position).map_err(|_| {
+                        CliError::Message("reference block start exceeds u32".to_owned())
+                    })?,
+                    end: u32::try_from(reference_end).map_err(|_| {
+                        CliError::Message("reference block end exceeds u32".to_owned())
+                    })?,
+                });
             }
-            segments.push(Segment {
-                key: MappingKey {
-                    reference,
-                    query,
-                    strand,
-                    diagonal,
-                },
-                start: u32::try_from(reference_position).map_err(|_| {
-                    CliError::Message("reference block start exceeds u32".to_owned())
-                })?,
-                end: u32::try_from(reference_end)
-                    .map_err(|_| CliError::Message("reference block end exceeds u32".to_owned()))?,
-            });
             reference_position = reference_end;
             query_position = query_end;
             if index < last {
