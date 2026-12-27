@@ -1,18 +1,20 @@
 // Copyright (c) 2026 Alejandro Gonzales-Irribarren <alejandrxgzi@gmail.com>
 // Distributed under the terms of the Apache License, Version 2.0.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Cursor, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::io::pack::{self, Format};
+use crate::io::storage::open_text;
 use crate::model::error::ChainError;
-#[cfg(feature = "gzip")]
-use flate2::read::MultiGzDecoder;
 use twobit::{TwoBitFile, TwoBitPhysicalFile};
 
-const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
+/// Capacity of the buffer before FASTA text.
+const TEXT_BUFFER: usize = 1 << 20;
 const TWOBIT_MAGIC: [u8; 4] = [0x43, 0x27, 0x41, 0x1a];
 const TWOBIT_REV_MAGIC: [u8; 4] = [0x1a, 0x41, 0x27, 0x43];
 
@@ -51,7 +53,7 @@ enum SequenceSource {
 /// # Variants
 ///
 /// * `TwoBit` - 2bit binary format
-/// * `Fasta` - FASTA text format (including .fa, .fasta, .fna, and gzipped variants)
+/// * `Fasta` - FASTA text format (including .fa, .fasta, .fna, and compressed variants)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SequenceFormat {
     TwoBit,
@@ -159,7 +161,7 @@ impl SequenceResolver {
                 },
             }),
             None => Err(sequence_error(format!(
-                "unsupported sequence format for {} (expected .2bit, .fa, .fasta, .fna, or gzipped FASTA)",
+                "unsupported sequence format for {} (expected .2bit, .fa, .fasta, .fna, or compressed FASTA)",
                 path.display()
             ))),
         }
@@ -199,12 +201,40 @@ impl SequenceResolver {
         start: u32,
         length: u32,
     ) -> Result<Vec<u8>, ChainError> {
+        self.range(cache, seq_name, start, length)
+            .map(Cow::into_owned)
+    }
+
+    /// The same as [`fetch`](Self::fetch), without a copy of what is in memory.
+    pub(crate) fn range(
+        &self,
+        cache: &mut SequenceCache,
+        seq_name: &[u8],
+        start: u32,
+        length: u32,
+    ) -> Result<Cow<'_, [u8]>, ChainError> {
         match &self.source {
-            SequenceSource::TwoBit(path) => cache.fetch_twobit(path, seq_name, start, length),
+            SequenceSource::TwoBit(path) => cache
+                .fetch_twobit(path, seq_name, start, length)
+                .map(Cow::Owned),
             SequenceSource::Loaded { path, sequences } => {
-                fetch_loaded_sequence(path, sequences, seq_name, start, length)
+                fetch_loaded_sequence(path, sequences, seq_name, start, length).map(Cow::Borrowed)
             }
         }
+    }
+
+    /// Creates the resolvers of both genomes, beside each other if there are threads.
+    pub(crate) fn new_pair(
+        reference: (&Path, Option<&HashSet<Vec<u8>>>),
+        query: (&Path, Option<&HashSet<Vec<u8>>>),
+    ) -> Result<(Self, Self), ChainError> {
+        let reference = || Self::new_filtered(reference.0, reference.1);
+        let query = || Self::new_filtered(query.0, query.1);
+        #[cfg(feature = "parallel")]
+        let (reference, query) = rayon::join(reference, query);
+        #[cfg(not(feature = "parallel"))]
+        let (reference, query) = (reference(), query());
+        Ok((reference?, query?))
     }
 
     /// Borrows a full decoded chromosome from the preloaded sequence map.
@@ -356,8 +386,8 @@ impl SequenceCache {
 
 /// Loads all sequences from a FASTA or 2bit input.
 ///
-/// If the path is `-`, data is read from stdin. Gzipped FASTA requires the `gzip`
-/// feature. Soft-masked bases from 2bit inputs are preserved.
+/// If the path is `-`, data is read from stdin. Compressed FASTA requires the `gzip`
+/// or `zstd` feature. Soft-masked bases from 2bit inputs are preserved.
 ///
 /// # Arguments
 ///
@@ -398,9 +428,17 @@ pub fn get_sequences<P: AsRef<Path>>(sequence: P) -> Result<SequenceMap, ChainEr
     }
 }
 
+/// The threads that unpack compressed sequences: as many as load 2bit files.
+fn unpacking_threads() -> usize {
+    #[cfg(feature = "parallel")]
+    return rayon::current_num_threads();
+    #[cfg(not(feature = "parallel"))]
+    return crate::io::storage::default_threads();
+}
+
 /// Loads sequences from standard input.
 ///
-/// Detects the format (gzip, 2bit, or FASTA) and parses accordingly.
+/// Detects the format (2bit, or FASTA, plain or compressed) and parses accordingly.
 ///
 /// # Output
 ///
@@ -414,20 +452,13 @@ fn from_stdin() -> Result<SequenceMap, ChainError> {
         ));
     }
 
-    if input.starts_with(&GZIP_MAGIC) {
-        #[cfg(feature = "gzip")]
-        {
-            return parse_fasta_reader(
-                BufReader::new(MultiGzDecoder::new(Cursor::new(input))),
-                "stdin",
-            );
+    let format = Format::of_first_bytes(&input);
+    if format != Format::Plain {
+        if let Err(error) = format.supported() {
+            return Err(sequence_error(error.to_string()));
         }
-        #[cfg(not(feature = "gzip"))]
-        {
-            return Err(sequence_error(
-                "gzip-compressed sequence input requires the `gzip` feature",
-            ));
-        }
+        let (_, text) = pack::reader(Cursor::new(input), unpacking_threads())?;
+        return parse_fasta_reader(BufReader::with_capacity(TEXT_BUFFER, text), "stdin");
     }
 
     if input.starts_with(&TWOBIT_MAGIC) || input.starts_with(&TWOBIT_REV_MAGIC) {
@@ -490,10 +521,50 @@ pub fn from_2bit_filtered<P: AsRef<Path>>(
     names: Option<&HashSet<Vec<u8>>>,
 ) -> Result<SequenceMap, ChainError> {
     let path = path.as_ref();
-    let file = File::open(path)
-        .map_err(|err| sequence_error(format!("cannot open 2bit {}: {err}", path.display())))?;
+    let open = || {
+        File::open(path)
+            .map(TwoBitInput::new)
+            .map_err(|err| sequence_error(format!("cannot open 2bit {}: {err}", path.display())))
+    };
     let source = format!("file {}", path.display());
-    read_2bit(file, &source, names)
+    let mut input = open()?;
+    let records = input.index(&source, names)?;
+    #[cfg(feature = "parallel")]
+    if records.len() > 1 && rayon::current_num_threads() > 1 && path.is_file() {
+        use rayon::prelude::*;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Every thread takes the next sequence, so that a long one keeps none waiting.
+        let next = AtomicUsize::new(0);
+        let big_endian = input.big_endian;
+        let read = || -> Result<Vec<_>, ChainError> {
+            let mut input = open()?;
+            input.big_endian = big_endian;
+            let mut read = Vec::new();
+            loop {
+                let n = next.fetch_add(1, Ordering::Relaxed);
+                let Some((name, offset)) = records.get(n) else {
+                    return Ok(read);
+                };
+                read.push((n, input.named_sequence(name, *offset, &source)));
+            }
+        };
+        let mut all = (0..rayon::current_num_threads().min(records.len()))
+            .into_par_iter()
+            .with_max_len(1)
+            .map(|_| read())
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        all.sort_unstable_by_key(|&(n, _)| n);
+        return records
+            .iter()
+            .zip(all)
+            .map(|((name, _), (_, sequence))| Ok((name.clone(), sequence?)))
+            .collect();
+    }
+    input.sequences(records, &source)
 }
 
 /// Parses 2bit format from a buffer.
@@ -523,7 +594,7 @@ const TWOBIT_READ_BUFFER: usize = 1 << 20;
 const TWOBIT_DNA_CHUNK: usize = 1 << 16;
 
 /// Four bases per packed byte, most significant pair first (T=0, C=1, A=2, G=3).
-const TWOBIT_QUADS: [[u8; 4]; 256] = twobit_quads();
+pub(super) const TWOBIT_QUADS: [[u8; 4]; 256] = twobit_quads();
 
 const fn twobit_quads() -> [[u8; 4]; 256] {
     const NUC: &[u8; 4] = b"TCAG";
@@ -569,65 +640,8 @@ fn read_2bit<R: Read + Seek>(
     names: Option<&HashSet<Vec<u8>>>,
 ) -> Result<SequenceMap, ChainError> {
     let mut input = TwoBitInput::new(reader);
-    let context = |err: std::io::Error| sequence_error(format!("cannot read 2bit {source}: {err}"));
-
-    let signature = input.bytes4().map_err(context)?;
-    input.big_endian = if u32::from_le_bytes(signature) == TWOBIT_SIGNATURE {
-        false
-    } else if u32::from_be_bytes(signature) == TWOBIT_SIGNATURE {
-        true
-    } else {
-        return Err(sequence_error(format!(
-            "{source} does not start with a 2bit signature"
-        )));
-    };
-    let version = input.u32().map_err(context)?;
-    if version > 1 {
-        return Err(sequence_error(format!(
-            "unsupported 2bit version {version} in {source}"
-        )));
-    }
-    let count = input.u32().map_err(context)?;
-    let _reserved = input.u32().map_err(context)?;
-
-    // Index: name -> data offset, first entry wins (as `twobit` lookups do).
-    let mut offsets: HashMap<Vec<u8>, u64> = HashMap::new();
-    for _ in 0..count {
-        let name_len = usize::from(input.byte().map_err(context)?);
-        let mut name = vec![0_u8; name_len];
-        input.read_exact(&mut name).map_err(context)?;
-        let offset = if version == 1 {
-            input.u64().map_err(context)?
-        } else {
-            u64::from(input.u32().map_err(context)?)
-        };
-        if std::str::from_utf8(&name).is_err() {
-            return Err(sequence_error(format!(
-                "2bit sequence name is not UTF-8 in {source}"
-            )));
-        }
-        // Skip sequences the caller did not ask for. A requested name that is
-        // absent from the file is simply never loaded and surfaces as
-        // MissingSequence at fetch time, matching the load-everything behavior.
-        if names.is_some_and(|filter| !filter.contains(&name)) {
-            continue;
-        }
-        offsets.entry(name).or_insert(offset);
-    }
-
-    let mut records: Vec<(Vec<u8>, u64)> = offsets.into_iter().collect();
-    records.sort_unstable_by_key(|&(_, offset)| offset);
-    let mut sequences = HashMap::with_capacity(records.len());
-    for (name, offset) in records {
-        let sequence = input.sequence(offset).map_err(|err| {
-            sequence_error(format!(
-                "cannot read {} from 2bit {source}: {err}",
-                String::from_utf8_lossy(&name)
-            ))
-        })?;
-        sequences.insert(name, sequence);
-    }
-    Ok(sequences)
+    let records = input.index(source, names)?;
+    input.sequences(records, source)
 }
 
 /// Buffered 2bit reader that tracks its position, so moving to the next record
@@ -647,6 +661,94 @@ impl<R: Read + Seek> TwoBitInput<R> {
             big_endian: false,
             dna: Vec::new(),
         }
+    }
+
+    /// Reads the header and the index: names, or those of them that are asked for,
+    /// and where their sequences begin, in the order of the file.
+    fn index(
+        &mut self,
+        source: &str,
+        names: Option<&HashSet<Vec<u8>>>,
+    ) -> Result<Vec<(Vec<u8>, u64)>, ChainError> {
+        let context =
+            |err: std::io::Error| sequence_error(format!("cannot read 2bit {source}: {err}"));
+
+        let signature = self.bytes4().map_err(context)?;
+        self.big_endian = if u32::from_le_bytes(signature) == TWOBIT_SIGNATURE {
+            false
+        } else if u32::from_be_bytes(signature) == TWOBIT_SIGNATURE {
+            true
+        } else {
+            return Err(sequence_error(format!(
+                "{source} does not start with a 2bit signature"
+            )));
+        };
+        let version = self.u32().map_err(context)?;
+        if version > 1 {
+            return Err(sequence_error(format!(
+                "unsupported 2bit version {version} in {source}"
+            )));
+        }
+        let count = self.u32().map_err(context)?;
+        let _reserved = self.u32().map_err(context)?;
+
+        // Index: name -> data offset, first entry wins (as `twobit` lookups do).
+        let mut offsets: HashMap<Vec<u8>, u64> = HashMap::new();
+        for _ in 0..count {
+            let name_len = usize::from(self.byte().map_err(context)?);
+            let mut name = vec![0_u8; name_len];
+            self.read_exact(&mut name).map_err(context)?;
+            let offset = if version == 1 {
+                self.u64().map_err(context)?
+            } else {
+                u64::from(self.u32().map_err(context)?)
+            };
+            if std::str::from_utf8(&name).is_err() {
+                return Err(sequence_error(format!(
+                    "2bit sequence name is not UTF-8 in {source}"
+                )));
+            }
+            // Skip sequences the caller did not ask for. A requested name that is
+            // absent from the file is simply never loaded and surfaces as
+            // MissingSequence at fetch time, matching the load-everything behavior.
+            if names.is_some_and(|filter| !filter.contains(&name)) {
+                continue;
+            }
+            offsets.entry(name).or_insert(offset);
+        }
+
+        let mut records: Vec<(Vec<u8>, u64)> = offsets.into_iter().collect();
+        records.sort_unstable_by_key(|&(_, offset)| offset);
+        Ok(records)
+    }
+
+    /// Reads the sequences of an index.
+    fn sequences(
+        &mut self,
+        records: Vec<(Vec<u8>, u64)>,
+        source: &str,
+    ) -> Result<SequenceMap, ChainError> {
+        let mut sequences = HashMap::with_capacity(records.len());
+        for (name, offset) in records {
+            let sequence = self.named_sequence(&name, offset, source)?;
+            sequences.insert(name, sequence);
+        }
+        Ok(sequences)
+    }
+
+    /// Reads one sequence; an error tells its name.
+    fn named_sequence(
+        &mut self,
+        name: &[u8],
+        offset: u64,
+        source: &str,
+    ) -> Result<Vec<u8>, ChainError> {
+        self.sequence(offset).map_err(|err| {
+            sequence_error(format!(
+                "cannot read {} from 2bit {source}: {err}",
+                String::from_utf8_lossy(name)
+            ))
+        })
     }
 
     fn read_exact(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
@@ -758,11 +860,11 @@ fn apply_2bit_blocks(sequence: &mut [u8], blocks: &[(usize, usize)], mask: impl 
 /// Loads sequences from a FASTA file.
 ///
 /// Opens the specified FASTA file and loads all sequences into memory.
-/// Automatically detects and handles gzip compression based on file extension.
+/// Compressed files (gzip, BGZF, zstd) are known by their first bytes.
 ///
 /// # Arguments
 ///
-/// * `path` - Path to the FASTA file (.fa, .fasta, .fna, or gzipped variants)
+/// * `path` - Path to the FASTA file (.fa, .fasta, .fna, plain or compressed)
 ///
 /// # Output
 ///
@@ -777,28 +879,9 @@ fn apply_2bit_blocks(sequence: &mut [u8], blocks: &[(usize, usize)], mask: impl 
 /// ```
 pub fn from_fa<P: AsRef<Path>>(path: P) -> Result<SequenceMap, ChainError> {
     let path = path.as_ref();
-    let file = File::open(path)?;
-
     let source = format!("file {}", path.display());
-    if path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("gz"))
-    {
-        #[cfg(feature = "gzip")]
-        {
-            return parse_fasta_reader(BufReader::new(MultiGzDecoder::new(file)), &source);
-        }
-
-        #[cfg(not(feature = "gzip"))]
-        {
-            return Err(sequence_error(
-                "gzip-compressed FASTA requires the `gzip` feature",
-            ));
-        }
-    }
-
-    parse_fasta_reader(BufReader::new(file), &source)
+    let (_, text) = open_text(path, unpacking_threads())?;
+    parse_fasta_reader(BufReader::with_capacity(TEXT_BUFFER, text), &source)
 }
 
 /// Parses FASTA format from a buffered reader.
@@ -916,7 +999,7 @@ fn detect_sequence_format(path: &Path) -> Option<SequenceFormat> {
     if is_fasta_extension(ext) {
         return Some(SequenceFormat::Fasta);
     }
-    if ext.eq_ignore_ascii_case("gz") {
+    if Format::of_name(path) != Format::Plain {
         let stem = Path::new(path.file_stem()?);
         let stem_ext = stem.extension().and_then(|inner| inner.to_str())?;
         if is_fasta_extension(stem_ext) {
@@ -948,13 +1031,13 @@ fn is_fasta_extension(ext: &str) -> bool {
 /// # Output
 ///
 /// Returns `Ok(Vec<u8>)` with the fetched subsequence or `Err(ChainError)` on failure
-fn fetch_loaded_sequence(
+fn fetch_loaded_sequence<'a>(
     path: &Path,
-    sequences: &SequenceMap,
+    sequences: &'a SequenceMap,
     seq_name: &[u8],
     start: u32,
     length: u32,
-) -> Result<Vec<u8>, ChainError> {
+) -> Result<&'a [u8], ChainError> {
     let sequence = match sequences.get(seq_name) {
         Some(sequence) => sequence,
         // A missing sequence name is reported distinctly so callers can skip
@@ -978,7 +1061,7 @@ fn fetch_loaded_sequence(
             path.display()
         )));
     }
-    Ok(sequence[start..end].to_vec())
+    Ok(&sequence[start..end])
 }
 
 /// Converts a byte slice to a UTF-8 string, with context for errors.

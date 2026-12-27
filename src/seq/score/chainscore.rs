@@ -5,18 +5,19 @@
 //! `chainCalcScore` (pinned kent commit `f1f04f7`).
 //!
 //! For each chain, the score is the sum over every block's bases of
-//! `matrix[query][target]`, minus the gap cost between consecutive blocks.
-//! Sequence is fetched per-chain via 2bit/FASTA random access (target always
+//! `matrix[query][reference]`, minus the gap cost between consecutive blocks.
+//! Sequence is fetched per-chain via 2bit/FASTA random access (reference always
 //! `+`; query reverse-complemented for `-` strand), mirroring
 //! [`crate::seq::antirepeat`]. Scores are accumulated in `i64`, which is an exact
 //! integer and reproduces kent's `double` + `%1.0f` output for any realistic
 //! genome.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use crate::model::block::AbsoluteBlock;
 use crate::model::error::ChainError;
-use crate::seq::revcomp::reverse_complement_in_place;
+use crate::seq::revcomp::complement_base;
 use crate::seq::score::gapcalc::GapCalc;
 use crate::seq::score::scoring::{CompactMatrix, ScoreMatrix};
 use crate::seq::sequence::{SequenceCache, SequenceResolver};
@@ -41,7 +42,7 @@ impl Default for ScoreConfig {
 
 /// Engine that recomputes chain scores from sequence.
 ///
-/// Holds the target (reference) and query sequence resolvers, the score matrix
+/// Holds the reference and query sequence resolvers, the score matrix
 /// (kept as the canonical source of truth, with a compact form derived for the
 /// hot loop), and the gap cost model.
 ///
@@ -54,7 +55,7 @@ impl Default for ScoreConfig {
 /// use chaintools::seq::sequence::SequenceCache;
 ///
 /// let scorer = ChainScorer::new(
-///     "target.2bit",
+///     "reference.2bit",
 ///     "query.2bit",
 ///     ScoreMatrix::default_dna(),
 ///     GapCalc::default_costs(),
@@ -79,7 +80,7 @@ impl ChainScorer {
     ///
     /// # Arguments
     ///
-    /// * `reference` - Path to the target/reference sequence file
+    /// * `reference` - Path to the reference sequence file
     /// * `query` - Path to the query sequence file
     /// * `matrix` - Score matrix (default or `-scoreScheme`)
     /// * `gap` - Gap cost model (default or `-linearGap`)
@@ -94,12 +95,30 @@ impl ChainScorer {
         matrix: ScoreMatrix,
         gap: GapCalc,
     ) -> Result<Self, ChainError> {
-        let compact = matrix.compact();
+        Self::new_filtered(reference, query, matrix, gap, None, None)
+    }
+
+    /// Creates a scorer that loads only the named 2bit sequences.
+    ///
+    /// A chain on another sequence is a [`ChainError::MissingSequence`]. `None`
+    /// loads all of them.
+    pub fn new_filtered<P: AsRef<Path>, Q: AsRef<Path>>(
+        reference: P,
+        query: Q,
+        matrix: ScoreMatrix,
+        gap: GapCalc,
+        reference_names: Option<&HashSet<Vec<u8>>>,
+        query_names: Option<&HashSet<Vec<u8>>>,
+    ) -> Result<Self, ChainError> {
+        let (reference, query) = SequenceResolver::new_pair(
+            (reference.as_ref(), reference_names),
+            (query.as_ref(), query_names),
+        )?;
         Ok(Self {
-            reference: SequenceResolver::new(reference)?,
-            query: SequenceResolver::new(query)?,
+            reference,
+            query,
+            compact: matrix.compact(),
             matrix,
-            compact,
             gap,
         })
     }
@@ -114,7 +133,7 @@ impl ChainScorer {
 
     /// Recomputes a chain's score from sequence (`chainCalcScore`).
     ///
-    /// Fetches the chain's own target span and strand-correct query span, then
+    /// Fetches the chain's own reference span and strand-correct query span, then
     /// walks the blocks: each block contributes the sum of `matrix[q][t]` over
     /// its bases, and each gap between consecutive blocks subtracts
     /// `GapCalc::cost(gap_query, gap_reference)`. Returns the `i64` score; the
@@ -134,56 +153,60 @@ impl ChainScorer {
         cache: &mut SequenceCache,
         chain: &OwnedChain,
     ) -> Result<i64, ChainError> {
-        let t_len = span_len(chain.reference_start, chain.reference_end, "target")?;
+        let r_len = span_len(chain.reference_start, chain.reference_end, "reference")?;
         let q_len = span_len(chain.query_start, chain.query_end, "query")?;
 
-        let t_seq =
+        let r_seq =
             self.reference
-                .fetch(cache, &chain.reference_name, chain.reference_start, t_len)?;
-        let q_seq = match chain.query_strand {
-            Strand::Plus => self
-                .query
-                .fetch(cache, &chain.query_name, chain.query_start, q_len)?,
-            Strand::Minus => {
-                let fetch_start = chain
-                    .query_size
-                    .checked_sub(chain.query_end)
-                    .ok_or_else(|| score_error("query minus-strand fetch underflows"))?;
-                let mut seq = self
-                    .query
-                    .fetch(cache, &chain.query_name, fetch_start, q_len)?;
-                reverse_complement_in_place(&mut seq);
-                seq
-            }
+                .range(cache, &chain.reference_name, chain.reference_start, r_len)?;
+        // The query of a chain on `-` is read backwards from the end of its range.
+        let minus = chain.query_strand == Strand::Minus;
+        let q_start = if minus {
+            chain
+                .query_size
+                .checked_sub(chain.query_end)
+                .ok_or_else(|| score_error("query minus-strand fetch underflows"))?
+        } else {
+            chain.query_start
         };
+        let q_seq = self.query.range(cache, &chain.query_name, q_start, q_len)?;
 
         let mut score: i64 = 0;
-        let mut t_pos = chain.reference_start;
+        let mut r_pos = chain.reference_start;
         let mut q_pos = chain.query_start;
         let block_count = chain.blocks.len();
 
         for (index, block) in chain.blocks.iter().enumerate() {
             let size = block.size as usize;
-            let t_off = (t_pos - chain.reference_start) as usize;
+            let r_off = (r_pos - chain.reference_start) as usize;
             let q_off = (q_pos - chain.query_start) as usize;
 
-            let t_block = t_seq
-                .get(t_off..t_off + size)
-                .ok_or_else(|| score_error("target block exceeds fetched sequence"))?;
-            let q_block = q_seq
-                .get(q_off..q_off + size)
-                .ok_or_else(|| score_error("query block exceeds fetched sequence"))?;
+            let r_block = r_seq
+                .get(r_off..r_off + size)
+                .ok_or_else(|| score_error("reference block exceeds fetched sequence"))?;
+            if q_off + size > q_seq.len() {
+                return Err(score_error("query block exceeds fetched sequence"));
+            }
 
-            score += score_ungapped_slices(q_block, t_block, &self.compact);
+            score += if minus {
+                let end = q_seq.len() - q_off;
+                let q_block = q_seq[end - size..end].iter().rev();
+                q_block
+                    .zip(r_block)
+                    .map(|(&q, &r)| i64::from(self.compact.pair(complement_base(q), r)))
+                    .sum()
+            } else {
+                score_ungapped_slices(&q_seq[q_off..q_off + size], r_block, &self.compact)
+            };
 
             if index + 1 < block_count {
                 let dq = gap_to_i32(block.gap_query, "query")?;
-                let dt = gap_to_i32(block.gap_reference, "reference")?;
-                let cost = self.gap.cost(dq, dt);
+                let dr = gap_to_i32(block.gap_reference, "reference")?;
+                let cost = self.gap.cost(dq, dr);
                 score -= i64::from(cost);
             }
 
-            t_pos += block.size + block.gap_reference;
+            r_pos += block.size + block.gap_reference;
             q_pos += block.size + block.gap_query;
         }
 
@@ -230,8 +253,8 @@ pub fn score_absolute_block(
 /// Scores absolute alignment blocks as a candidate chain.
 ///
 /// Each block contributes its ungapped slice score and each neighboring gap
-/// subtracts `gap.cost(dq, dt)`, where `dq` is the query gap and `dt` is the
-/// reference/target gap.
+/// subtracts `gap.cost(dq, dr)`, where `dq` is the query gap and `dr` is the
+/// reference gap.
 pub fn score_absolute_blocks(
     blocks: &[AbsoluteBlock],
     query_seq: &[u8],
@@ -257,7 +280,7 @@ pub fn score_absolute_blocks(
                 return Err(score_error("absolute blocks are not sorted by query start"));
             }
 
-            let dt = next
+            let dr = next
                 .reference_start
                 .checked_sub(block.reference_end)
                 .ok_or_else(|| score_error("absolute block reference coordinates overlap"))?;
@@ -265,7 +288,7 @@ pub fn score_absolute_blocks(
                 .query_start
                 .checked_sub(block.query_end)
                 .ok_or_else(|| score_error("absolute block query coordinates overlap"))?;
-            score -= i64::from(gap.cost(gap_to_i32(dq, "query")?, gap_to_i32(dt, "reference")?));
+            score -= i64::from(gap.cost(gap_to_i32(dq, "query")?, gap_to_i32(dr, "reference")?));
         }
     }
 
@@ -505,14 +528,14 @@ mod tests {
         let temp = TempDir::new();
         let reference = temp.path().join("t.2bit");
         let query = temp.path().join("q.2bit");
-        // target A C, query C N.
+        // reference A C, query C N.
         write_twobit(&reference, ">chr1\nAC\n");
         write_twobit(&query, ">chr1\nCN\n");
 
         let scorer = scorer(&reference, &query);
         let mut cache = SequenceCache::default();
         let chain = single_block_chain("chr1", 2, "chr1", 2, Strand::Plus, 0, 2, 2);
-        // query C vs target A = -114; query N vs target C = 0.
+        // query C vs reference A = -114; query N vs reference C = 0.
         assert_eq!(scorer.score_chain(&mut cache, &chain).unwrap(), -114);
     }
 
@@ -521,7 +544,7 @@ mod tests {
         let temp = TempDir::new();
         let reference = temp.path().join("t.2bit");
         let query = temp.path().join("q.2bit");
-        // Target: ACGT ACGT (8 bases, no gap). Query: ACGT NN ACGT (query gap 2).
+        // Reference: ACGT ACGT (8 bases, no gap). Query: ACGT NN ACGT (query gap 2).
         write_twobit(&reference, ">chr1\nACGTACGT\n");
         write_twobit(&query, ">chr1\nACGTNNACGT\n");
 
@@ -553,7 +576,7 @@ mod tests {
                 },
             ],
         };
-        // 382 + 382 - gapCalcCost(dq=2, dt=0) = 382 + 382 - 360 = 404.
+        // 382 + 382 - gapCalcCost(dq=2, dr=0) = 382 + 382 - 360 = 404.
         assert_eq!(scorer.score_chain(&mut cache, &chain).unwrap(), 404);
     }
 

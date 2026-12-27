@@ -1,23 +1,20 @@
 // Copyright (c) 2026 Alejandro Gonzales-Irribarren <alejandrxgzi@gmail.com>
 // Distributed under the terms of the Apache License, Version 2.0.
 
-use std::fs::File;
-use std::io::{BufRead, BufWriter, Write};
+use std::io::{BufRead, Write};
 use std::path::PathBuf;
 
-use chaintools::io::writer::write_chain_dense;
+use chaintools::io::writer::LineWriter;
 use chaintools::{ChainError, OwnedChain, Strand, StreamItem, StreamingReader};
 use clap::Args;
-#[cfg(feature = "gzip")]
-use flate2::{Compression, write::GzEncoder};
 
 use super::CliError;
-
-const OUTPUT_BUFFER_CAPACITY: usize = 1024 * 1024;
+use super::batch::for_chains;
+use super::output::CompressArgs;
 
 /// Command-line arguments for the swap subcommand.
 ///
-/// Swaps the target and query sides of every chain, equivalent to UCSC
+/// Swaps the reference and query sides of every chain, equivalent to UCSC
 /// `chainSwap`. The swapped chain describes the same alignment in the opposite
 /// direction; scores and chain IDs are preserved and output order matches input
 /// order (pipe into `chaintools sort` if sorted output is needed).
@@ -46,17 +43,13 @@ pub struct SwapArgs {
     )]
     out_chain: Option<PathBuf>,
 
-    #[arg(
-        short = 'G',
-        long = "gzip",
-        help = "Compress swap output with gzip. Requires the `gzip` feature."
-    )]
-    gzip: bool,
+    #[command(flatten)]
+    compression: CompressArgs,
 }
 
 /// Runs the swap subcommand.
 ///
-/// Streams chains, swaps each chain's target and query sides, and writes the
+/// Streams chains, swaps each chain's reference and query sides, and writes the
 /// result. Metadata/comment lines are passed through unchanged.
 ///
 /// # Arguments
@@ -80,10 +73,11 @@ where
     W: Write,
     E: Write,
 {
-    validate_output_args(&args)?;
+    let encoding = args.compression.encoding(args.out_chain.as_deref())?;
     super::ensure_inputs_exist(&[], &[("input chain", args.chain.as_deref())])?;
     if let Some(out_chain) = &args.out_chain {
-        super::validate_distinct_paths("--out-chain", out_chain, args.chain.as_deref())?;
+        let input = [("chain", args.chain.as_deref())];
+        super::validate_distinct_paths("--out-chain", out_chain, &input)?;
     }
 
     let input_desc = args
@@ -96,63 +90,9 @@ where
         .map_or_else(|| "<stdout>".to_owned(), |path| path.display().to_string());
     log::info!("swap: reading chains from {input_desc}, writing to {output_desc}");
 
-    if let Some(path) = &args.out_chain {
-        let file = File::create(path)?;
-        let writer = BufWriter::with_capacity(OUTPUT_BUFFER_CAPACITY, file);
-        if args.gzip {
-            run_gzip_output(&args, stdin, writer)?;
-        } else {
-            let mut writer = writer;
-            run_to_writer(&args, stdin, &mut writer)?;
-            writer.flush()?;
-        }
-    } else if args.gzip {
-        run_gzip_output(&args, stdin, stdout)?;
-    } else {
-        run_to_writer(&args, stdin, stdout)?;
-        stdout.flush()?;
-    }
-
-    Ok(())
-}
-
-#[cfg(feature = "gzip")]
-fn run_gzip_output<R, W>(args: &SwapArgs, stdin: &mut R, writer: W) -> Result<(), CliError>
-where
-    R: BufRead,
-    W: Write,
-{
-    let mut writer = GzEncoder::new(writer, Compression::fast());
-    run_to_writer(args, stdin, &mut writer)?;
-    writer.try_finish()?;
-    writer.get_mut().flush()?;
-    Ok(())
-}
-
-#[cfg(not(feature = "gzip"))]
-fn run_gzip_output<R, W>(_args: &SwapArgs, _stdin: &mut R, _writer: W) -> Result<(), CliError>
-where
-    R: BufRead,
-    W: Write,
-{
-    Err(CliError::Message(
-        "--gzip requires chaintools to be built with the `gzip` feature".to_owned(),
-    ))
-}
-
-#[cfg(feature = "gzip")]
-fn validate_output_args(_args: &SwapArgs) -> Result<(), CliError> {
-    Ok(())
-}
-
-#[cfg(not(feature = "gzip"))]
-fn validate_output_args(args: &SwapArgs) -> Result<(), CliError> {
-    if args.gzip {
-        return Err(CliError::Message(
-            "--gzip requires chaintools to be built with the `gzip` feature".to_owned(),
-        ));
-    }
-    Ok(())
+    encoding.write_to(args.out_chain.as_deref(), stdout, |mut out| {
+        run_to_writer(&args, stdin, &mut out)
+    })
 }
 
 fn run_to_writer<R, W>(args: &SwapArgs, stdin: &mut R, writer: &mut W) -> Result<(), CliError>
@@ -160,52 +100,59 @@ where
     R: BufRead,
     W: Write,
 {
-    let written = if let Some(path) = &args.chain {
-        let mut reader = StreamingReader::from_path(path)?;
-        process_stream(&mut reader, writer)?
-    } else {
-        let mut reader = StreamingReader::new(stdin);
-        process_stream(&mut reader, writer)?
-    };
+    let mut written = 0;
+    for_chains(
+        args.chain.as_slice(),
+        stdin,
+        writer,
+        |_| (),
+        process_stream,
+        |swapped: u64| {
+            written += swapped;
+            Ok(())
+        },
+    )?;
 
     super::log_summary("swap", &[("chains", written), ("written", written)]);
     Ok(())
 }
 
 /// Streams chains through the swap transform, returning the number written.
-fn process_stream<R: BufRead, W: Write>(
-    reader: &mut StreamingReader<R>,
-    writer: &mut W,
-) -> Result<u64, CliError> {
-    let mut written = 0u64;
+fn process_stream(
+    reader: &mut StreamingReader<&[u8]>,
+    out: &mut Vec<u8>,
+    written: &mut u64,
+) -> Result<(), CliError> {
+    let mut line = LineWriter::new(out);
     while let Some(item) = reader.next_item()? {
         match item {
-            StreamItem::MetaLine(line) => {
-                writer.write_all(&line)?;
-                writer.write_all(b"\n")?;
+            StreamItem::MetaLine(meta) => {
+                line.text(&meta)?;
+                line.text(b"\n")?;
             }
             StreamItem::Header(header) => {
                 let offset = header.offset;
                 let blocks = reader.read_blocks(offset)?;
                 let mut chain = header.into_chain(blocks);
                 swap_chain(&mut chain, offset)?;
-                write_chain_dense(writer, &chain)?;
-                written += 1;
+                line.header(&chain, chain.id)?;
+                line.blocks(&chain.blocks)?;
+                *written += 1;
             }
         }
     }
-    Ok(written)
+    Ok(line.finish()?)
 }
 
-/// Swaps a chain's target and query sides in place (UCSC `chainSwap`).
+/// Swaps a chain's reference and query sides in place (UCSC `chainSwap`).
 ///
 /// The swapped chain describes the same alignment in the opposite direction:
-/// the old query becomes the new target (always on `+`) and the old target
+/// the old query becomes the new reference (always on `+`) and the old reference
 /// becomes the new query, keeping the original query strand. Score and chain ID
 /// are untouched.
 ///
 /// For a `+` query both sides walk forward, so block order is preserved and each
-/// block's `dt`/`dq` are exchanged. For a `-` query the new coordinates run
+/// block's `dr`/`dq` are exchanged. For a `-` query the new coordinates run
 /// opposite to the original traversal, so block order reverses; because gaps sit
 /// *between* blocks, the gap following a reversed block is the one recorded on
 /// its successor in the reversed list, not the one it carried itself.
@@ -222,7 +169,7 @@ fn swap_chain(chain: &mut OwnedChain, offset: usize) -> Result<(), ChainError> {
     if chain.reference_strand != Strand::Plus {
         return Err(format_error(
             offset,
-            "cannot swap a chain whose target strand is not +",
+            "cannot swap a chain whose reference strand is not +",
         ));
     }
     super::validate_block_spans(chain, offset)?;
@@ -250,8 +197,8 @@ fn swap_chain(chain: &mut OwnedChain, offset: usize) -> Result<(), ChainError> {
     chain.reference_end = reference_end;
     chain.query_start = query_start;
     chain.query_end = query_end;
-    // The new target is the old query read on `+`, and the new query is the old
-    // target read in the old query's direction: the strand letter carries over.
+    // The new reference is the old query read on `+`, and the new query is the old
+    // reference read in the old query's direction: the strand letter carries over.
 
     match chain.query_strand {
         Strand::Plus => {
@@ -305,7 +252,7 @@ mod tests {
 
     /// One `+/+` block.
     const PLUS_ONE_BLOCK: &str = "chain 100 chr1 1000 + 10 30 qry1 500 + 40 60 7\n20\n\n";
-    /// Several `+/+` blocks with unequal target/query gaps.
+    /// Several `+/+` blocks with unequal reference/query gaps.
     const PLUS_MANY_BLOCKS: &str =
         "chain 4200 chr1 1000 + 10 63 qry1 500 + 40 93 9\n20\t3\t1\n10\t5\t7\n15\n\n";
     /// One `+/-` block.
@@ -322,7 +269,7 @@ mod tests {
             SwapArgs {
                 chain: None,
                 out_chain: None,
-                gzip: false,
+                compression: CompressArgs::default(),
             },
             &mut stdin,
             &mut stdout,
@@ -338,7 +285,7 @@ mod tests {
             .expect("swap arguments should parse");
         assert_eq!(cli.args.chain, Some(PathBuf::from("in.chain")));
         assert!(cli.args.out_chain.is_none());
-        assert!(!cli.args.gzip);
+        assert!(!cli.args.compression.gzip);
     }
 
     #[test]
@@ -351,7 +298,7 @@ mod tests {
 
     #[test]
     fn swaps_many_plus_blocks_exchanging_gaps() {
-        // Block order is preserved; each block's dt/dq are exchanged.
+        // Block order is preserved; each block's dr/dq are exchanged.
         assert_eq!(
             swap_text(PLUS_MANY_BLOCKS),
             "chain 4200 qry1 500 + 40 93 chr1 1000 + 10 63 9\n20\t1\t3\n10\t7\t5\n15\n\n"
@@ -360,8 +307,8 @@ mod tests {
 
     #[test]
     fn swaps_single_minus_block_from_sizes() {
-        // New target = query on +: 20 - 7 = 13 .. 20 - 3 = 17.
-        // New query = target on -: 100 - 4 = 96 .. 100 - 0 = 100.
+        // New reference = query on +: 20 - 7 = 13 .. 20 - 3 = 17.
+        // New query = reference on -: 100 - 4 = 96 .. 100 - 0 = 100.
         assert_eq!(
             swap_text(MINUS_ONE_BLOCK),
             "chain 250 qry2 20 + 13 17 chr2 100 - 96 100 11\n4\n\n"
@@ -371,7 +318,7 @@ mod tests {
     #[test]
     fn swaps_many_minus_blocks_reversing_block_order_and_gaps() {
         // Blocks reverse to 5, 3, 4; the gap after a reversed block is the one
-        // recorded on its successor in the reversed list, with dt/dq exchanged.
+        // recorded on its successor in the reversed list, with dr/dq exchanged.
         assert_eq!(
             swap_text(MINUS_MANY_BLOCKS),
             "chain 777 qry2 60 + 41 55 chr2 100 - 85 100 13\n5\t0\t2\n3\t2\t1\n4\n\n"
@@ -407,18 +354,18 @@ mod tests {
             SwapArgs {
                 chain: None,
                 out_chain: None,
-                gzip: false,
+                compression: CompressArgs::default(),
             },
             &mut stdin,
             &mut stdout,
             &mut stderr,
         )
         .expect_err("short block list should be rejected");
-        assert!(err.to_string().contains("do not sum to the target span"));
+        assert!(err.to_string().contains("do not sum to the reference span"));
     }
 
     #[test]
-    fn rejects_minus_target_strand() {
+    fn rejects_minus_reference_strand() {
         let mut stdin = Cursor::new(b"chain 1 chr1 100 - 0 4 qry1 100 + 0 4 1\n4\n\n".to_vec());
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -426,13 +373,13 @@ mod tests {
             SwapArgs {
                 chain: None,
                 out_chain: None,
-                gzip: false,
+                compression: CompressArgs::default(),
             },
             &mut stdin,
             &mut stdout,
             &mut stderr,
         )
-        .expect_err("minus target strand should be rejected");
-        assert!(err.to_string().contains("target strand is not +"));
+        .expect_err("minus reference strand should be rejected");
+        assert!(err.to_string().contains("reference strand is not +"));
     }
 }

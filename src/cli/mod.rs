@@ -1,20 +1,32 @@
 // Copyright (c) 2026 Alejandro Gonzales-Irribarren <alejandrxgzi@gmail.com>
 // Distributed under the terms of the Apache License, Version 2.0.
 
+mod align;
 pub mod anti_repeat;
+mod batch;
 pub mod bed;
 pub mod compare;
+pub mod compose;
 pub mod convert;
 pub mod coverage;
+#[cfg(feature = "table")]
+pub mod depth;
 pub mod filter;
 pub mod liftover;
 pub mod merge;
+pub mod output;
+#[cfg(feature = "table")]
+pub mod query;
 pub mod score;
 pub mod sort;
 mod sort_core;
 pub mod split;
+#[cfg(feature = "sql")]
+pub mod sql;
 pub mod stats;
 pub mod swap;
+#[cfg(feature = "table")]
+mod table;
 
 use std::fmt;
 use std::io::{self, BufRead, Write};
@@ -71,25 +83,36 @@ enum Command {
     Bed(bed::BedArgs),
     #[command(about = "Compare exact mappings, coverage, ambiguity, and continuity")]
     Compare(compare::CompareArgs),
-    #[command(about = "Convert chain files to VCF, MAF, or BAM")]
+    #[command(about = "Make chains from A to C of chains from A to B and from B to C")]
+    Compose(compose::ComposeArgs),
+    #[command(about = "Convert chain files to VCF, MAF, PAF, BAM, or a table, and back")]
     Convert(convert::ConvertArgs),
     #[command(about = "Measure annotation feature coverage by aligned chain blocks")]
     Coverage(coverage::CoverageArgs),
+    #[cfg(feature = "table")]
+    #[command(about = "Count the species aligned to each base of the reference (from tables)")]
+    Depth(depth::DepthArgs),
     #[command(about = "Filter chain files")]
     Filter(filter::FilterArgs),
-    #[command(about = "Map BED coordinates through a chain (reference/target -> query)")]
+    #[command(about = "Map BED coordinates through a chain (reference -> query)")]
     Liftover(liftover::LiftoverArgs),
     #[command(about = "Merge chain files")]
     Merge(merge::MergeArgs),
+    #[cfg(feature = "table")]
+    #[command(about = "Look up regions in the chains of one or many species (from tables)")]
+    Query(query::QueryArgs),
     #[command(about = "Recompute chain scores from sequence (UCSC chainScore-compatible)")]
     Score(score::ScoreArgs),
     #[command(about = "Split chain files")]
     Split(split::SplitArgs),
     #[command(about = "Sort chain files")]
     Sort(sort::SortArgs),
+    #[cfg(feature = "sql")]
+    #[command(about = "Ask the tables of one or many species in SQL (DuckDB)")]
+    Sql(sql::SqlArgs),
     #[command(about = "Summarize alignment, gap, and continuity statistics")]
     Stats(stats::StatsArgs),
-    #[command(about = "Swap the target and query sides of chains (UCSC chainSwap)")]
+    #[command(about = "Swap the reference and query sides of chains (UCSC chainSwap)")]
     Swap(swap::SwapArgs),
 }
 
@@ -99,14 +122,21 @@ impl std::fmt::Display for Command {
             Command::AntiRepeat(_) => f.write_str("antirepeat"),
             Command::Bed(_) => f.write_str("bed"),
             Command::Compare(_) => f.write_str("compare"),
+            Command::Compose(_) => f.write_str("compose"),
             Command::Convert(_) => f.write_str("convert"),
             Command::Coverage(_) => f.write_str("coverage"),
+            #[cfg(feature = "table")]
+            Command::Depth(_) => f.write_str("depth"),
             Command::Filter(_) => f.write_str("filter"),
             Command::Liftover(_) => f.write_str("liftover"),
             Command::Merge(_) => f.write_str("merge"),
+            #[cfg(feature = "table")]
+            Command::Query(_) => f.write_str("query"),
             Command::Score(_) => f.write_str("score"),
             Command::Split(_) => f.write_str("split"),
             Command::Sort(_) => f.write_str("sort"),
+            #[cfg(feature = "sql")]
+            Command::Sql(_) => f.write_str("sql"),
             Command::Stats(_) => f.write_str("stats"),
             Command::Swap(_) => f.write_str("swap"),
         }
@@ -201,7 +231,7 @@ where
 
     log::info!(
         "chaintools [{}] v{}",
-        &cli.command,
+        cli.command,
         env!("CARGO_PKG_VERSION")
     );
     let start = std::time::Instant::now();
@@ -210,14 +240,21 @@ where
         Command::AntiRepeat(args) => anti_repeat::run(args, stdin, stdout, stderr),
         Command::Bed(args) => bed::run(args, stdin, stdout, stderr),
         Command::Compare(args) => compare::run(args, stdin, stdout, stderr),
+        Command::Compose(args) => compose::run(args, stdin, stdout),
         Command::Convert(args) => convert::run(args, stdin, stdout, stderr),
         Command::Coverage(args) => coverage::run(args, stdin, stdout, stderr),
+        #[cfg(feature = "table")]
+        Command::Depth(args) => depth::run(args, stdout),
         Command::Filter(args) => filter::run(args, stdin, stdout, stderr),
         Command::Liftover(args) => liftover::run(args, stdin, stdout, stderr),
         Command::Merge(args) => merge::run(args, stdin, stdout, stderr),
+        #[cfg(feature = "table")]
+        Command::Query(args) => query::run(args, stdout),
         Command::Score(args) => score::run(args, stdin, stdout, stderr),
         Command::Split(args) => split::run(args, stdin, stdout, stderr),
         Command::Sort(args) => sort::run(args, stdin, stdout, stderr),
+        #[cfg(feature = "sql")]
+        Command::Sql(args) => sql::run(args, stdin, stdout),
         Command::Stats(args) => stats::run(args, stdin, stdout, stderr),
         Command::Swap(args) => swap::run(args, stdin, stdout, stderr),
     };
@@ -314,9 +351,18 @@ pub(crate) fn ensure_inputs_exist(
     Ok(())
 }
 
+/// Whether a block has no base that has to have one. The last one can have none: then the
+/// chain ends in a gap, as a part does that `netools subset --split-on-rbest` cut in one.
+/// So can the first, which `swap` makes of it on the other strand.
+pub(crate) fn has_empty_block(blocks: &[chaintools::Block]) -> bool {
+    let is_empty = |block: &chaintools::Block| block.size == 0;
+    let inner = blocks.get(1..blocks.len().saturating_sub(1));
+    inner.is_some_and(|inner| inner.iter().any(is_empty)) || blocks.iter().all(is_empty)
+}
+
 /// Checks that a chain's block list accounts for exactly both header spans.
 ///
-/// `sum(sizes) + sum(inner target gaps)` must equal the target span, and the
+/// `sum(sizes) + sum(inner reference gaps)` must equal the reference span, and the
 /// same must hold on the query side. Widened to `u64` so a malformed chain is
 /// reported instead of overflowing. Shared by `swap` and `liftover`, which both
 /// have to trust these spans before transforming coordinates.
@@ -345,12 +391,17 @@ pub(crate) fn validate_block_spans(
         }
     }
 
-    let reference_span = span_len(chain.reference_start, chain.reference_end, offset, "target")?;
+    let reference_span = span_len(
+        chain.reference_start,
+        chain.reference_end,
+        offset,
+        "reference",
+    )?;
     let query_span = span_len(chain.query_start, chain.query_end, offset, "query")?;
     if reference != u64::from(reference_span) {
         return Err(span_error(
             offset,
-            "chain blocks do not sum to the target span",
+            "chain blocks do not sum to the reference span",
         ));
     }
     if query != u64::from(query_span) {
@@ -374,17 +425,16 @@ fn span_error(offset: usize, message: impl Into<String>) -> ChainError {
     }
 }
 
-/// Rejects an output path that resolves to the same file as the input chain.
+/// Rejects an output that is the file of an input.
 ///
 /// Writing the output would truncate the input before it is read, so this is a
-/// pre-flight check rather than a recoverable error. Nothing to do when the
-/// input is standard input.
+/// pre-flight check rather than a recoverable error.
 ///
 /// # Arguments
 ///
 /// * `label` - Name of the output flag, used in the error message
 /// * `output` - The requested output path
-/// * `input` - The input chain path, or `None` for standard input
+/// * `inputs` - What each input is and its path, or `None` if it is not a file
 ///
 /// # Output
 ///
@@ -392,18 +442,38 @@ fn span_error(offset: usize, message: impl Into<String>) -> ChainError {
 pub(crate) fn validate_distinct_paths(
     label: &str,
     output: &Path,
-    input: Option<&Path>,
+    inputs: &[(&str, Option<&Path>)],
 ) -> Result<(), CliError> {
-    let Some(input) = input else {
-        return Ok(());
-    };
-    if resolve_path(output)? == resolve_path(input)? {
-        return Err(CliError::Message(format!(
-            "{label} must not be the same path as input chain {}",
-            input.display()
-        )));
+    for (what, input) in inputs {
+        let Some(input) = input else { continue };
+        if is_same_file(output, input) {
+            return Err(CliError::Message(format!(
+                "{label} must not be the same path as input {what} {}",
+                input.display()
+            )));
+        }
     }
     Ok(())
+}
+
+/// Whether two paths lead to one file, also through links or as two names of it.
+/// The first need not be there yet. Pipes and devices are no files.
+pub(crate) fn is_same_file(output: &Path, other: &Path) -> bool {
+    if let Ok(output) = std::fs::metadata(output) {
+        if !output.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        if let Ok(other) = std::fs::metadata(other) {
+            use std::os::unix::fs::MetadataExt;
+            return (output.dev(), output.ino()) == (other.dev(), other.ino());
+        }
+    }
+    match (resolve_path(output), resolve_path(other)) {
+        (Ok(output), Ok(other)) => output == other,
+        // One is in a folder that is not there; the command will say so.
+        _ => output == other,
+    }
 }
 
 /// Resolves a path for comparison, tolerating a not-yet-created output file.
@@ -459,12 +529,8 @@ fn configure_logging(level: LevelFilter) -> Result<(), CliError> {
 fn configure_threads(threads: usize) -> Result<(), CliError> {
     rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
-        .build()
-        .map_err(|err| {
-            CliError::Message(format!("failed to configure global thread pool: {err}"))
-        })?;
-
-    Ok(())
+        .build_global()
+        .map_err(|err| CliError::Message(format!("failed to configure global thread pool: {err}")))
 }
 
 #[cfg(test)]
@@ -555,7 +621,7 @@ mod tests {
             "chaintools",
             "anti-repeat",
             "--reference",
-            "target.2bit",
+            "reference.2bit",
             "--query",
             "query.2bit",
         ])

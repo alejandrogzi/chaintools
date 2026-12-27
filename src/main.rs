@@ -4,13 +4,12 @@
 mod cli;
 
 use clap::Parser;
-use std::io::{self, BufReader, BufWriter, Write};
+use std::io::{self, BufWriter, Write};
 
 fn main() {
     let cli = cli::Cli::parse();
 
-    let stdin = io::stdin();
-    let mut stdin = BufReader::new(stdin.lock());
+    let mut stdin = cli::output::Input::default();
     let mut stdout = BufWriter::with_capacity(1024 * 1024, io::stdout().lock());
     let mut stderr = io::stderr().lock();
 

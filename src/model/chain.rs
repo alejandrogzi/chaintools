@@ -79,8 +79,9 @@ pub struct Chain {
 ///
 /// assert!(forward != reverse);
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Strand {
+    #[default]
     Plus,
     Minus,
 }

@@ -1,0 +1,92 @@
+#chain	id	net_level	syn_class	is_rbest	fill_score
+# a word 2
+#chain 5 1
+# a word 2
+#chain 5 1
+##gapPenalties=axtChain O=400 E=30 2
+##matrix=axtChain 16 91,-114 1
+##gapPenalties=axtChain O=400 E=30 0
+##matrix=axtChain 16 91,-114 0
+##matrix=axtChain 16 91,-114 0
+0	45	1	top	1	97
+1	58	1	top	1	1320
+2	16	1	top	0	2897
+3	56	1	top	1	2500
+4	30	1	top	1	5000
+5	56	1	top	1	250
+6	16	1	top	1	103
+7	49	1	top	1	2728
+8	43	1	top	0	2000
+9	3	1	top	1	1336
+10	11	1	top	0	5000
+11	11	1	top	0	5000
+12	11	1	top	1	5000
+13	3	2	nonSyn	1	22
+14	3	2	nonSyn	1	9
+15	3	1	top	0	13
+16	17	1	top	1	4728
+17	8	1	top	0	2600
+18	15	1	top	1	117965
+19	15	1	top	1	117965
+20	15	1	top	1	117965
+21	21	2	nonSyn	0	2909
+22	6	2	syn	1	2216
+23	9	2	inv	0	5000
+24	32	2	nonSyn	1	1000
+25	32	1	top	1	77
+26	31	1	top	0	5000
+27	51	1	top	1	5000
+28	22	1	top	1	2491
+29	54	1	top	0	4097
+30	54	1	top	0	4097
+31	18	2	syn	0	514
+32	2	1	top	0	5000
+33	25	1	top	0	943
+34	55	1	top	1	176822
+35	55	1	top	1	176822
+36	55	1	top	1	176822
+37	25	2	syn	0	259
+38	14	2	nonSyn	0	1587
+39	23	1	top	1	6499
+40	23	1	top	1	6499
+41	23	1	top	1	6499
+42	14	2	nonSyn	1	209
+43	14	2	nonSyn	0	1170
+44	60	2	nonSyn	0	2812
+45	28	1	top	0	157
+46	50	1	top	1	2138
+47	50	1	top	1	2138
+48	50	1	top	1	2138
+49	50	1	top	1	2138
+50	28	2	syn	0	3
+51	28	2	syn	0	1
+52	28	2	syn	0	1
+53	28	1	top	0	36
+54	48	1	top	1	5000
+55	7	1	top	1	2782
+56	4	1	top	1	2703
+57	4	1	top	1	2703
+58	4	1	top	1	2703
+59	4	1	top	1	2703
+60	4	1	top	1	2703
+61	28	2	nonSyn	0	8
+62	28	2	nonSyn	1	44
+63	12	2	nonSyn	0	20
+64	12	2	nonSyn	0	60
+65	60	1	top	1	2188
+66	60	1	top	0	2188
+67	27	2	nonSyn	0	92
+68	27	1	top	0	6
+69	59	1	top	1	150283
+70	27	1	top	0	1354
+71	1	1	top	1	5000
+72	1	1	top	0	5000
+73	27	2	syn	0	115
+74	5	1	top	0	23891
+75	29	1	top	0	132324
+76	33	1	top	0	2577
+77	10	1	top	0	9
+78	5	1	top	0	10950
+79	10	1	top	0	2923
+80	44	1	top	0	34101
+81	52	1	top	0	5000

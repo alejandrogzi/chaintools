@@ -4,18 +4,17 @@
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
-#[cfg(feature = "gzip")]
-use flate2::read::MultiGzDecoder;
+use memchr::memchr;
 
-#[cfg(not(feature = "gzip"))]
-use crate::io::storage::gzip_feature_error;
-use crate::io::storage::is_gz_path;
+use crate::io::storage::{default_threads, open_text};
 use crate::model::block::{AbsoluteBlock, Block, absolute_to_dense_blocks};
 use crate::model::chain::Strand;
 use crate::model::error::ChainError;
-use crate::parser::common::{is_blank, parse_block, parse_header_with_default_id};
+use crate::parser::common::{
+    is_blank, parse_block, parse_header_with_default_id, parse_plain_block,
+};
 
-/// Capacity of the buffered reader wrapping file/gzip chain inputs.
+/// Capacity of the buffered reader wrapping chain inputs.
 ///
 /// A large buffer cuts the number of read syscalls on big chain files, which
 /// matters for multi-hundred-megabyte inputs streamed line by line.
@@ -265,7 +264,7 @@ impl OwnedChainHeader {
 /// # Fields
 ///
 /// * `reader` - The underlying buffered reader
-/// * `buf` - Internal buffer for line reading (8KB capacity)
+/// * `buf` - Internal buffer for lines that the reader's buffer does not hold whole
 /// * `offset` - Current byte offset in the input
 /// * `next_id` - Counter for auto-generated chain IDs
 ///
@@ -348,6 +347,26 @@ impl<R: BufRead> StreamingReader<R> {
     /// ```
     pub fn set_next_generated_id(&mut self, next_id: u64) {
         self.next_id = next_id;
+    }
+
+    /// Sets the byte offset that the next byte of the input counts as.
+    ///
+    /// For readers of a part of a file whose errors and headers should tell
+    /// offsets in the whole file.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use chaintools::io::stream::StreamingReader;
+    ///
+    /// let file = b"##comment\nchain 1 chr1 100 + 0 10 chr2 100 + 0 10 1\n10\n\n";
+    /// let mut stream = StreamingReader::new(&file[10..]);
+    /// stream.set_offset(10);
+    /// assert_eq!(stream.next_header()?.unwrap().offset, 10);
+    /// # Ok::<(), chaintools::ChainError>(())
+    /// ```
+    pub fn set_offset(&mut self, offset: usize) {
+        self.offset = offset;
     }
 
     /// Returns the next id that will be generated for a header without an id.
@@ -487,19 +506,28 @@ impl<R: BufRead> StreamingReader<R> {
     /// }
     /// ```
     pub fn next_item(&mut self) -> Result<Option<StreamItem>, ChainError> {
+        let next_id = self.next_id;
         loop {
-            let Some((line_start, line)) = self.read_trimmed_line()? else {
-                return Ok(None);
-            };
-            if line.is_empty() || is_blank(line) {
-                continue;
+            let item = self.with_line(|line_start, line| {
+                if is_blank(line) {
+                    return Ok(None);
+                }
+                if line[0] == b'#' {
+                    return Ok(Some((StreamItem::MetaLine(line.to_vec()), true)));
+                }
+                parse_header_line(line_start, line, next_id)
+                    .map(|(header, own_id)| Some((StreamItem::Header(header), own_id)))
+            })?;
+            match item {
+                None => return Ok(None),
+                Some(None) => continue,
+                Some(Some((item, own_id))) => {
+                    if !own_id {
+                        self.next_id += 1;
+                    }
+                    return Ok(Some(item));
+                }
             }
-            if line[0] == b'#' {
-                return Ok(Some(StreamItem::MetaLine(line.to_vec())));
-            }
-            let header_line = line.to_vec();
-            let header = self.parse_header_line(line_start, &header_line)?;
-            return Ok(Some(StreamItem::Header(header)));
         }
     }
 
@@ -534,15 +562,56 @@ impl<R: BufRead> StreamingReader<R> {
     /// ```
     pub fn read_blocks(&mut self, header_offset: usize) -> Result<Vec<Block>, ChainError> {
         let mut blocks = Vec::new();
+        self.read_blocks_into(header_offset, &mut blocks)?;
+        Ok(blocks)
+    }
+
+    /// [`StreamingReader::read_blocks`] into a vector that is used again.
+    ///
+    /// What `blocks` held before is dropped. After an error it holds the blocks
+    /// before the line that is wrong.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use chaintools::io::stream::StreamingReader;
+    ///
+    /// let data = b"chain 1 chr1 1000 + 0 25 chr2 1000 + 0 20 1\n10\t5\t0\n10\n\n";
+    /// let mut stream = StreamingReader::new(&data[..]);
+    /// let mut blocks = Vec::new();
+    /// while let Some(header) = stream.next_header()? {
+    ///     stream.read_blocks_into(header.offset, &mut blocks)?;
+    ///     assert_eq!(blocks.len(), 2);
+    /// }
+    /// # Ok::<(), chaintools::ChainError>(())
+    /// ```
+    pub fn read_blocks_into(
+        &mut self,
+        header_offset: usize,
+        blocks: &mut Vec<Block>,
+    ) -> Result<(), ChainError> {
+        blocks.clear();
         loop {
-            let Some((line_start, line)) = self.read_trimmed_line()? else {
-                break;
-            };
-            if is_blank(line) {
+            // As many usual lines as the buffer holds, then one of any kind.
+            let text = filled(&mut self.reader)?;
+            let mut read = 0;
+            while let Some((block, length)) = parse_plain_block(&text[read..]) {
+                blocks.push(block);
+                read += length;
+            }
+            self.reader.consume(read);
+            self.offset += read;
+
+            let more = self.with_line(|line_start, line| {
+                if is_blank(line) {
+                    return Ok(false);
+                }
+                blocks.push(parse_block(line, line_start)?);
+                Ok(true)
+            })?;
+            if more != Some(true) {
                 break;
             }
-            let block = parse_block(line, line_start)?;
-            blocks.push(block);
         }
 
         if blocks.is_empty() {
@@ -552,7 +621,7 @@ impl<R: BufRead> StreamingReader<R> {
             });
         }
 
-        Ok(blocks)
+        Ok(())
     }
 
     /// Skip block lines for the most recently returned header without parsing.
@@ -587,113 +656,112 @@ impl<R: BufRead> StreamingReader<R> {
     /// }
     /// ```
     pub fn skip_blocks(&mut self) -> Result<(), ChainError> {
-        while let Some((_, line)) = self.read_trimmed_line()? {
-            if is_blank(line) {
-                break;
-            }
-        }
+        while self.with_line(|_, line| Ok(!is_blank(line)))? == Some(true) {}
         Ok(())
     }
 
-    /// Reads a line from the underlying reader and trims newline characters.
+    /// Calls `f` with the byte offset of the next line and with the line itself,
+    /// without its newline or carriage return.
     ///
-    /// Returns the starting byte offset and the line content without trailing
-    /// newline or carriage return characters. Returns None when EOF is reached.
-    /// The internal buffer is cleared and reused for each call to minimize allocations.
-    ///
-    /// # Arguments
-    ///
-    /// * `&mut self` - Mutable reference to the streaming reader
-    ///
-    /// # Output
-    ///
-    /// Returns `Ok(Some((offset, line_slice)))` with the byte offset and trimmed line,
-    /// `Ok(None)` when EOF is reached, or `Err(ChainError)` for read failures
-    ///
-    /// # Examples
-    ///
-    /// ```ignore
-    /// use std::io::BufReader;
-    /// use chaintools::io::stream::StreamingReader;
-    ///
-    /// let data = b"chain 1 chr1 1000 + 0 1000 chr2 1000 + 0 1000 1\n";
-    /// let reader = BufReader::new(&data[..]);
-    /// let mut stream_reader = StreamingReader::new(reader);
-    ///
-    /// if let Some((offset, line)) = stream_reader.read_trimmed_line()? {
-    ///     println!("Line at offset {}: {:?}", offset, line);
-    /// }
-    /// ```
-    fn read_trimmed_line(&mut self) -> Result<Option<(usize, &[u8])>, ChainError> {
-        self.buf.clear();
+    /// The line is only copied if it is not in the reader's buffer as a whole.
+    /// Returns `None` at the end of the input.
+    #[inline]
+    fn with_line<T>(
+        &mut self,
+        f: impl FnOnce(usize, &[u8]) -> Result<T, ChainError>,
+    ) -> Result<Option<T>, ChainError> {
         let start = self.offset;
+        let buffered = filled(&mut self.reader)?;
+        if let Some(end) = memchr(b'\n', buffered) {
+            let done = f(start, trim_line(&buffered[..end]));
+            self.reader.consume(end + 1);
+            self.offset += end + 1;
+            return done.map(Some);
+        }
+        self.buf.clear();
         let n = self.reader.read_until(b'\n', &mut self.buf)?;
         if n == 0 {
             return Ok(None);
         }
         self.offset += n;
-        if let Some(b'\n') = self.buf.last() {
-            self.buf.pop();
-        }
-        if let Some(b'\r') = self.buf.last() {
-            self.buf.pop();
-        }
-        Ok(Some((start, self.buf.as_slice())))
-    }
-
-    fn parse_header_line(
-        &mut self,
-        header_offset: usize,
-        header_line: &[u8],
-    ) -> Result<OwnedChainHeader, ChainError> {
-        let default_id = self.next_id;
-        let (meta, has_explicit_id) =
-            parse_header_with_default_id(header_line, header_offset, default_id)?;
-        let reference_name = slice_name(header_line, header_offset, meta.reference_name.clone())?;
-        let query_name = slice_name(header_line, header_offset, meta.query_name.clone())?;
-        if !has_explicit_id {
-            self.next_id = default_id
-                .checked_add(1)
-                .ok_or_else(|| ChainError::Format {
-                    offset: header_offset,
-                    msg: "generated chain id overflows u64".into(),
-                })?;
-        }
-
-        Ok(OwnedChainHeader {
-            offset: header_offset,
-            score: meta.score,
-            reference_name,
-            reference_size: meta.reference_size,
-            reference_strand: meta.reference_strand,
-            reference_start: meta.reference_start,
-            reference_end: meta.reference_end,
-            query_name,
-            query_size: meta.query_size,
-            query_strand: meta.query_strand,
-            query_start: meta.query_start,
-            query_end: meta.query_end,
-            id: meta.id,
-        })
+        let line = self.buf.strip_suffix(b"\n").unwrap_or(&self.buf);
+        f(start, trim_line(line)).map(Some)
     }
 }
 
+/// What the reader's buffer holds; more is read if that is nothing. As in
+/// [`BufRead::read_until`], a signal in the middle of it is no error.
+#[inline]
+fn filled<R: BufRead>(reader: &mut R) -> std::io::Result<&[u8]> {
+    loop {
+        match reader.fill_buf() {
+            Ok([]) => return Ok(&[]),
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    // Only the buffer once more: the borrow checker cannot see that it may be returned above.
+    reader.fill_buf()
+}
+
+/// A line without the carriage return at its end.
+#[inline]
+fn trim_line(line: &[u8]) -> &[u8] {
+    line.strip_suffix(b"\r").unwrap_or(line)
+}
+
+/// Parses a header line; tells whether the line has an id or got `default_id`.
+fn parse_header_line(
+    header_offset: usize,
+    header_line: &[u8],
+    default_id: u64,
+) -> Result<(OwnedChainHeader, bool), ChainError> {
+    let (meta, has_explicit_id) =
+        parse_header_with_default_id(header_line, header_offset, default_id)?;
+    let reference_name = slice_name(header_line, header_offset, meta.reference_name.clone())?;
+    let query_name = slice_name(header_line, header_offset, meta.query_name.clone())?;
+    if !has_explicit_id && default_id == u64::MAX {
+        return Err(ChainError::Format {
+            offset: header_offset,
+            msg: "generated chain id overflows u64".into(),
+        });
+    }
+
+    let header = OwnedChainHeader {
+        offset: header_offset,
+        score: meta.score,
+        reference_name,
+        reference_size: meta.reference_size,
+        reference_strand: meta.reference_strand,
+        reference_start: meta.reference_start,
+        reference_end: meta.reference_end,
+        query_name,
+        query_size: meta.query_size,
+        query_strand: meta.query_strand,
+        query_start: meta.query_start,
+        query_end: meta.query_end,
+        id: meta.id,
+    };
+    Ok((header, has_explicit_id))
+}
+
 impl StreamingReader<Box<dyn BufRead>> {
-    /// Convenience to open a path for streaming (will decompress gzip if enabled).
+    /// Convenience to open a path for streaming, plain or compressed.
     ///
     /// Opens the file at the given path and creates a buffered streaming reader.
-    /// If the path has a .gz extension and the gzip feature is enabled, automatically
-    /// wraps the file in a gzip decoder. Returns an error if gzip is required but
-    /// the feature is not enabled.
+    /// Whether the file is compressed follows from its first bytes, not from its
+    /// name. Returns an error if the file is compressed and this build lacks the
+    /// feature for it (`gzip` or `zstd`).
     ///
     /// # Arguments
     ///
-    /// * `path` - Path to the chain file (plain text or gzip compressed)
+    /// * `path` - Path to the chain file (plain text, gzip, BGZF or zstd)
     ///
     /// # Output
     ///
     /// Returns `Ok(StreamingReader)` ready to parse the file, or `Err(ChainError)`
-    /// if the file cannot be opened or gzip decompression is unavailable
+    /// if the file cannot be opened or decompression is unavailable
     ///
     /// # Examples
     ///
@@ -703,7 +771,7 @@ impl StreamingReader<Box<dyn BufRead>> {
     /// // Open a plain text chain file
     /// let mut reader = StreamingReader::from_path("example.chain")?;
     ///
-    /// // Open a gzip compressed chain file (requires gzip feature)
+    /// // Open a gzip compressed chain file (requires the gzip feature)
     /// let mut gz_reader = StreamingReader::from_path("example.chain.gz")?;
     ///
     /// while let Some(chain) = reader.next_chain()? {
@@ -711,28 +779,10 @@ impl StreamingReader<Box<dyn BufRead>> {
     /// }
     /// ```
     pub fn from_path<P: AsRef<Path>>(path: P) -> Result<Self, ChainError> {
-        let path = path.as_ref();
-        if is_gz_path(path) {
-            #[cfg(feature = "gzip")]
-            {
-                let file = std::fs::File::open(path)?;
-                let reader = BufReader::with_capacity(INPUT_BUFFER_CAPACITY, file);
-                let decoder = MultiGzDecoder::new(reader);
-                return Ok(StreamingReader::new(Box::new(BufReader::with_capacity(
-                    INPUT_BUFFER_CAPACITY,
-                    decoder,
-                ))));
-            }
-            #[cfg(not(feature = "gzip"))]
-            {
-                return Err(gzip_feature_error());
-            }
-        }
-
-        let file = std::fs::File::open(path)?;
+        let (_, text) = open_text(path, default_threads())?;
         Ok(StreamingReader::new(Box::new(BufReader::with_capacity(
             INPUT_BUFFER_CAPACITY,
-            file,
+            text,
         ))))
     }
 }

@@ -1,24 +1,23 @@
 // Copyright (c) 2026 Alejandro Gonzales-Irribarren <alejandrxgzi@gmail.com>
 // Distributed under the terms of the Apache License, Version 2.0.
 
-use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
-#[cfg(feature = "gzip")]
-use std::io::BufReader;
-use std::io::{BufRead, BufWriter, Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-#[cfg(feature = "mmap")]
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use chaintools::io::pack::Format;
+use chaintools::io::storage::SharedBytes;
 use clap::Args;
 use memchr::memchr;
+use rayon::prelude::*;
 
 use super::CliError;
+use super::output::{CompressArgs, Encoding, threads};
 
 const IO_BUFFER_CAPACITY: usize = 1024 * 1024;
-const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 
 #[derive(Debug, Args)]
 pub struct SplitArgs {
@@ -57,12 +56,8 @@ pub struct SplitArgs {
     )]
     chunks: Option<NonZeroUsize>,
 
-    #[arg(
-        short = 'G',
-        long = "gzip",
-        help = "Compress every split output file with gzip. Requires the `gzip` feature."
-    )]
-    gzip: bool,
+    #[command(flatten)]
+    compression: CompressArgs,
 
     #[arg(
         short = 'R',
@@ -149,7 +144,7 @@ where
     W: Write,
     E: Write,
 {
-    validate_output_args(&args)?;
+    let encoding = args.compression.encoding(None)?;
 
     let input = if let Some(path) = &args.chain {
         log::info!("Loading chain text from {}", path.display());
@@ -191,10 +186,10 @@ where
             mode.describe(),
             chain_starts.len()
         );
-        let output = single_output_path(&output_dir, &input.basename, args.gzip);
+        let output = single_output_path(&output_dir, &input.basename, encoding.format);
         ensure_output_paths_absent(std::slice::from_ref(&output))?;
 
-        if let Some(source_path) = input.symlink_source(args.gzip) {
+        if let Some(source_path) = input.symlink_source(encoding.format) {
             log::info!(
                 "Symlinking original input {} to {}",
                 source_path.display(),
@@ -217,7 +212,8 @@ where
             output,
             input.shared_bytes(),
             std::slice::from_ref(&whole),
-            args.gzip,
+            encoding,
+            threads(),
         )?;
         log::info!("Finished writing 1 split file");
         return Ok(());
@@ -235,7 +231,7 @@ where
         input.bytes().len(),
         &chain_starts,
         mode,
-        args.gzip,
+        encoding.format,
         randomize,
     );
     ensure_output_paths_absent(
@@ -248,62 +244,13 @@ where
     log::info!("Writing {} split files", plans.len());
     log::debug!("Split mode: {}", mode.describe());
 
-    write_output_plans(&plans, input.shared_bytes(), args.gzip)?;
+    write_output_plans(&plans, input.shared_bytes(), encoding)?;
 
     log::info!(
         "Finished writing {} split files into {}",
         plans.len(),
         output_dir.display()
     );
-    Ok(())
-}
-
-/// Validates output arguments for split command.
-/// Checks that gzip output is only used when the gzip feature is enabled.
-///
-/// # Arguments
-///
-/// * `args` - Split command arguments
-///
-/// # Output
-///
-/// Returns `Ok(())` if valid or `Err(CliError)` if invalid
-#[cfg(feature = "gzip")]
-fn validate_output_args(_args: &SplitArgs) -> Result<(), CliError> {
-    Ok(())
-}
-
-/// Validates output arguments for split command.
-///
-/// Returns an error if gzip is requested but the gzip feature is not enabled.
-///
-/// # Arguments
-///
-/// * `args` - Split command arguments
-///
-/// # Output
-///
-/// Returns `Ok(())` if valid or `Err(CliError)` if invalid
-///
-/// # Examples
-///
-/// ```ignore
-/// use chaintools::cli::split::validate_output_args;
-/// use chaintools::CliError;
-///
-/// let args = SplitArgs::test_validate_args(vec!["chaintools", "--in", "file.chain"]);
-/// assert!(validate_output_args(&args).is_ok());
-///
-/// let args = SplitArgs::test_validate_args(vec!["chaintools", "--in", "file.chain", "--gzip"]);
-/// assert!(matches!(validate_output_args(&args), Err(CliError::Message(_))));
-/// ```
-#[cfg(not(feature = "gzip"))]
-fn validate_output_args(args: &SplitArgs) -> Result<(), CliError> {
-    if args.gzip {
-        return Err(CliError::Message(
-            "--gzip requires chaintools to be built with the `gzip` feature".to_owned(),
-        ));
-    }
     Ok(())
 }
 
@@ -344,7 +291,7 @@ fn should_collapse(mode: SplitMode, total_chains: usize) -> bool {
 /// * `total_bytes` - The total size of the input file
 /// * `chain_starts` - The byte ranges of each chain in the input file
 /// * `mode` - The split mode
-/// * `gzip` - Whether to compress the output files
+/// * `format` - What the output files are compressed with
 /// * `randomize` - `Some(seed)` shuffles chain order with the seed; `None` keeps input order
 ///
 /// # Output
@@ -363,8 +310,8 @@ fn should_collapse(mode: SplitMode, total_chains: usize) -> bool {
 /// let total_bytes = 100;
 /// let chain_starts = vec![0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100];
 /// let mode = SplitMode::Files(NonZeroUsize::new(2).unwrap());
-/// let gzip = false;
-/// let plans = plan_outputs(&output_dir, &basename, total_bytes, &chain_starts, mode, gzip, None);
+/// let format = Format::Plain;
+/// let plans = plan_outputs(&output_dir, &basename, total_bytes, &chain_starts, mode, format, None);
 /// assert_eq!(plans.len(), 2);
 /// ```
 fn plan_outputs(
@@ -373,7 +320,7 @@ fn plan_outputs(
     total_bytes: usize,
     chain_starts: &[usize],
     mode: SplitMode,
-    gzip: bool,
+    format: Format,
     randomize: Option<u64>,
 ) -> Vec<OutputPlan> {
     let total_chains = chain_starts.len();
@@ -406,7 +353,7 @@ fn plan_outputs(
         .into_iter()
         .enumerate()
         .map(|(index, part)| {
-            let path = output_dir.join(output_filename(index + 1, width, basename, gzip));
+            let path = output_dir.join(output_filename(index + 1, width, basename, format));
             let byte_ranges = match &order {
                 None => {
                     let byte_start = if part.start == 0 {
@@ -468,7 +415,7 @@ fn merge_chain_ranges(
 ///
 /// * `output_dir` - The output directory
 /// * `basename` - The base name of the input file
-/// * `gzip` - Whether to compress the output file
+/// * `format` - What the output file is compressed with
 ///
 /// # Output
 ///
@@ -482,12 +429,12 @@ fn merge_chain_ranges(
 ///
 /// let output_dir = PathBuf::from("out");
 /// let basename = "sample.chain";
-/// let gzip = false;
-/// let path = single_output_path(&output_dir, &basename, gzip);
+/// let format = Format::Plain;
+/// let path = single_output_path(&output_dir, &basename, format);
 /// assert_eq!(path, output_dir.join("part.00001.sample.chain"));
 /// ```
-fn single_output_path(output_dir: &Path, basename: &str, gzip: bool) -> PathBuf {
-    output_dir.join(output_filename(1, 5, basename, gzip))
+fn single_output_path(output_dir: &Path, basename: &str, format: Format) -> PathBuf {
+    output_dir.join(output_filename(1, 5, basename, format))
 }
 
 /// Returns the filename for an output file.
@@ -497,7 +444,7 @@ fn single_output_path(output_dir: &Path, basename: &str, gzip: bool) -> PathBuf 
 /// * `index` - The output file index
 /// * `width` - The width of the output file index
 /// * `basename` - The base name of the input file
-/// * `gzip` - Whether to compress the output file
+/// * `format` - What the output file is compressed with
 ///
 /// # Output
 ///
@@ -511,16 +458,17 @@ fn single_output_path(output_dir: &Path, basename: &str, gzip: bool) -> PathBuf 
 /// let index = 1;
 /// let width = 5;
 /// let basename = "sample.chain";
-/// let gzip = false;
-/// let filename = output_filename(index, width, basename, gzip);
+/// let format = Format::Plain;
+/// let filename = output_filename(index, width, basename, format);
 /// assert_eq!(filename, "part.00001.sample.chain");
 /// ```
-fn output_filename(index: usize, width: usize, basename: &str, gzip: bool) -> String {
-    if gzip {
-        format!("part.{index:0width$}.{basename}.chain.gz")
-    } else {
-        format!("part.{index:0width$}.{basename}.chain")
-    }
+fn output_filename(index: usize, width: usize, basename: &str, format: Format) -> String {
+    let suffix = match format {
+        Format::Plain => "",
+        Format::Bgzf => ".gz",
+        Format::Zstd => ".zst",
+    };
+    format!("part.{index:0width$}.{basename}.chain{suffix}")
 }
 
 /// Minimal SplitMix64 PRNG.
@@ -596,69 +544,51 @@ fn ensure_output_paths_absent(paths: &[PathBuf]) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Writes output files in parallel.
-#[cfg(feature = "parallel")]
+/// Writes the split files, several at a time.
+///
+/// Where they are compressed, one that is more than the share of a thread gets the
+/// help of all threads instead, for its turn.
 fn write_output_plans(
     plans: &[OutputPlan],
-    source: SharedInputBytes,
-    gzip: bool,
+    source: SharedBytes,
+    encoding: Encoding,
 ) -> Result<(), CliError> {
-    use rayon::prelude::*;
-
-    plans.par_iter().try_for_each(|plan| {
-        write_output_slice(plan.path.clone(), source.clone(), &plan.byte_ranges, gzip)
-    })
-}
-
-/// Writes output files sequentially.
-#[cfg(not(feature = "parallel"))]
-fn write_output_plans(
-    plans: &[OutputPlan],
-    source: SharedInputBytes,
-    gzip: bool,
-) -> Result<(), CliError> {
-    for plan in plans {
-        write_output_slice(plan.path.clone(), source.clone(), &plan.byte_ranges, gzip)?;
-    }
-    Ok(())
+    let write = |plan: &OutputPlan, threads| {
+        write_output_slice(
+            plan.path.clone(),
+            source.clone(),
+            &plan.byte_ranges,
+            encoding,
+            threads,
+        )
+    };
+    let share = source.as_slice().len() / threads();
+    let (large, small): (Vec<_>, Vec<_>) = plans.iter().partition(|plan| {
+        let size: usize = plan.byte_ranges.iter().map(ExactSizeIterator::len).sum();
+        encoding.format != Format::Plain && size > share
+    });
+    large.iter().try_for_each(|plan| write(plan, threads()))?;
+    small.par_iter().try_for_each(|plan| write(plan, 1))
 }
 
 /// Writes a slice of bytes to a file.
 fn write_output_slice(
     path: PathBuf,
-    source: SharedInputBytes,
+    source: SharedBytes,
     byte_ranges: &[std::ops::Range<usize>],
-    gzip: bool,
+    encoding: Encoding,
+    threads: usize,
 ) -> Result<(), CliError> {
     let bytes = source.as_slice();
     let total: usize = byte_ranges.iter().map(|range| range.len()).sum();
     log::debug!("Writing {} bytes to {}", total, path.display());
 
-    let file = File::create(&path)?;
-    let writer = BufWriter::with_capacity(IO_BUFFER_CAPACITY, file);
-
-    #[cfg(feature = "gzip")]
-    if gzip {
-        use flate2::{Compression, write::GzEncoder};
-
-        let mut encoder = GzEncoder::new(writer, Compression::fast());
+    encoding.write_on(&mut File::create(&path)?, threads, |out| {
         for range in byte_ranges {
-            encoder.write_all(&bytes[range.clone()])?;
+            out.write_all(&bytes[range.clone()])?;
         }
-        encoder.try_finish()?;
-        encoder.get_mut().flush()?;
-        return Ok(());
-    }
-
-    #[cfg(not(feature = "gzip"))]
-    let _ = gzip;
-
-    let mut writer = writer;
-    for range in byte_ranges {
-        writer.write_all(&bytes[range.clone()])?;
-    }
-    writer.flush()?;
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Scans the input file for chain starts.
@@ -732,96 +662,27 @@ fn is_blank(line: &[u8]) -> bool {
     line.iter().all(|byte| byte.is_ascii_whitespace())
 }
 
-/// Shared input bytes.
-///
-/// # Variants
-///
-/// * `Mmap` - Bytes from a memory-mapped file
-/// * `Owned` - Bytes from an owned vector
-#[cfg_attr(all(feature = "mmap", not(feature = "gzip")), allow(dead_code))]
-#[derive(Clone)]
-enum SharedInputBytes {
-    #[cfg(feature = "mmap")]
-    Mmap(Arc<memmap2::Mmap>),
-    Owned(std::sync::Arc<Vec<u8>>),
-}
-
-/// Returns a slice of bytes.
-impl SharedInputBytes {
-    fn as_slice(&self) -> &[u8] {
-        match self {
-            #[cfg(feature = "mmap")]
-            SharedInputBytes::Mmap(bytes) => &bytes[..],
-            SharedInputBytes::Owned(bytes) => bytes.as_slice(),
-        }
-    }
-}
-
 /// Loaded input file.
 struct LoadedInput {
-    bytes: SharedInputBytes,
+    bytes: SharedBytes,
     basename: String,
     source_path: Option<PathBuf>,
-    source_encoding: SourceEncoding,
+    format: Format,
     _temp: Option<TempInputFile>,
 }
 
 impl LoadedInput {
     /// Loads an input file from a path.
     fn from_path(path: &Path) -> Result<Self, CliError> {
-        if path.extension().is_some_and(|ext| ext == OsStr::new("gz")) {
-            #[cfg(feature = "gzip")]
-            {
-                let file = File::open(path)?;
-                let mut decoder = flate2::read::MultiGzDecoder::new(BufReader::with_capacity(
-                    IO_BUFFER_CAPACITY,
-                    file,
-                ));
-                let mut buffer = Vec::new();
-                decoder.read_to_end(&mut buffer)?;
-                log::debug!("Loaded gzip input through decompression");
-                return Ok(Self {
-                    bytes: SharedInputBytes::Owned(std::sync::Arc::new(buffer)),
-                    basename: derive_basename(path),
-                    source_path: Some(fs::canonicalize(path)?),
-                    source_encoding: SourceEncoding::Gzip,
-                    _temp: None,
-                });
-            }
-            #[cfg(not(feature = "gzip"))]
-            {
-                return Err(CliError::Chain(
-                    chaintools::io::storage::gzip_feature_error(),
-                ));
-            }
-        }
-
-        #[cfg(feature = "mmap")]
-        {
-            let file = File::open(path)?;
-            let mmap = unsafe { memmap2::MmapOptions::new().map(&file)? };
-            log::debug!("Loaded plain input through memory mapping");
-            Ok(Self {
-                bytes: SharedInputBytes::Mmap(Arc::new(mmap)),
-                basename: derive_basename(path),
-                source_path: Some(fs::canonicalize(path)?),
-                source_encoding: SourceEncoding::Plain,
-                _temp: None,
-            })
-        }
-
-        #[cfg(not(feature = "mmap"))]
-        {
-            let buffer = fs::read(path)?;
-            log::debug!("Loaded plain input into owned memory");
-            Ok(Self {
-                bytes: SharedInputBytes::Owned(std::sync::Arc::new(buffer)),
-                basename: derive_basename(path),
-                source_path: Some(fs::canonicalize(path)?),
-                source_encoding: SourceEncoding::Plain,
-                _temp: None,
-            })
-        }
+        let (format, bytes) = SharedBytes::from_path(path, threads())?;
+        log::debug!("Loaded input as {format:?}");
+        Ok(Self {
+            bytes,
+            basename: derive_basename(path),
+            source_path: Some(fs::canonicalize(path)?),
+            format,
+            _temp: None,
+        })
     }
 
     /// Loads an input file from standard input.
@@ -832,60 +693,15 @@ impl LoadedInput {
             return Err(CliError::Message("standard input is empty".to_owned()));
         }
 
-        let gzip = temp.starts_with_gzip_magic()?;
-        if gzip {
-            #[cfg(feature = "gzip")]
-            {
-                let file = File::open(&temp.path)?;
-                let mut decoder = flate2::read::MultiGzDecoder::new(BufReader::with_capacity(
-                    IO_BUFFER_CAPACITY,
-                    file,
-                ));
-                let mut buffer = Vec::new();
-                decoder.read_to_end(&mut buffer)?;
-                log::debug!("Decoded gzip-compressed standard input into memory");
-                return Ok(Self {
-                    bytes: SharedInputBytes::Owned(std::sync::Arc::new(buffer)),
-                    basename: "stdin".to_owned(),
-                    source_path: None,
-                    source_encoding: SourceEncoding::Gzip,
-                    _temp: Some(temp),
-                });
-            }
-            #[cfg(not(feature = "gzip"))]
-            {
-                return Err(CliError::Chain(
-                    chaintools::io::storage::gzip_feature_error(),
-                ));
-            }
-        }
-
-        #[cfg(feature = "mmap")]
-        {
-            let file = File::open(&temp.path)?;
-            let mmap = unsafe { memmap2::MmapOptions::new().map(&file)? };
-            log::debug!("Staged standard input to a temporary mmap-backed file");
-            Ok(Self {
-                bytes: SharedInputBytes::Mmap(Arc::new(mmap)),
-                basename: "stdin".to_owned(),
-                source_path: None,
-                source_encoding: SourceEncoding::Plain,
-                _temp: Some(temp),
-            })
-        }
-
-        #[cfg(not(feature = "mmap"))]
-        {
-            let buffer = fs::read(&temp.path)?;
-            log::debug!("Staged standard input into owned memory");
-            Ok(Self {
-                bytes: SharedInputBytes::Owned(std::sync::Arc::new(buffer)),
-                basename: "stdin".to_owned(),
-                source_path: None,
-                source_encoding: SourceEncoding::Plain,
-                _temp: Some(temp),
-            })
-        }
+        let (format, bytes) = SharedBytes::from_path(&temp.path, threads())?;
+        log::debug!("Staged standard input as {format:?} in a temporary file");
+        Ok(Self {
+            bytes,
+            basename: "stdin".to_owned(),
+            source_path: None,
+            format,
+            _temp: Some(temp),
+        })
     }
 
     /// Returns the bytes of the input file.
@@ -894,7 +710,7 @@ impl LoadedInput {
     }
 
     /// Returns the shared bytes of the input file.
-    fn shared_bytes(&self) -> SharedInputBytes {
+    fn shared_bytes(&self) -> SharedBytes {
         self.bytes.clone()
     }
 
@@ -904,26 +720,10 @@ impl LoadedInput {
     }
 
     /// Returns the symlink source path of the input file.
-    fn symlink_source(&self, gzip_output: bool) -> Option<PathBuf> {
+    fn symlink_source(&self, wanted: Format) -> Option<PathBuf> {
         let path = self.source_path.as_ref()?;
-        match (self.source_encoding, gzip_output) {
-            (SourceEncoding::Plain, false) | (SourceEncoding::Gzip, true) => Some(path.clone()),
-            _ => None,
-        }
+        (self.format == wanted).then(|| path.clone())
     }
-}
-
-/// Source encoding.
-///
-/// # Variants
-///
-/// * `Plain` - Plain text
-/// * `Gzip` - Gzip compressed
-#[cfg_attr(not(feature = "gzip"), allow(dead_code))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SourceEncoding {
-    Plain,
-    Gzip,
 }
 
 /// Output plan.
@@ -955,14 +755,6 @@ impl TempInputFile {
         file.flush()?;
         Ok((Self { path }, size))
     }
-
-    /// Returns true if the file starts with gzip magic.
-    fn starts_with_gzip_magic(&self) -> Result<bool, CliError> {
-        let mut file = File::open(&self.path)?;
-        let mut magic = [0u8; 2];
-        let read = file.read(&mut magic)?;
-        Ok(read == 2 && magic == GZIP_MAGIC)
-    }
 }
 
 /// Drops a temporary input file.
@@ -991,14 +783,17 @@ fn copy_with_buffer<R: Read, W: Write>(reader: &mut R, writer: &mut W) -> Result
 
 /// Creates a temporary path.
 fn create_temp_path(prefix: &str) -> Result<PathBuf, CliError> {
+    // Two threads can ask at the same time, and then the clock says the same to both.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     let dir = std::env::temp_dir();
-    for attempt in 0..1024u64 {
+    for _ in 0..1024 {
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
         let path = dir.join(format!(
-            ".chaintools-split-{prefix}-{}-{nonce}-{attempt}.tmp",
+            ".chaintools-split-{prefix}-{}-{nonce}-{number}.tmp",
             std::process::id()
         ));
         if !path.exists() {
@@ -1018,8 +813,11 @@ fn derive_basename(path: &Path) -> String {
         .file_name()
         .unwrap_or(path.as_os_str())
         .to_string_lossy();
-    let without_gz = file_name.strip_suffix(".gz").unwrap_or(&file_name);
-    let without_chain = without_gz.strip_suffix(".chain").unwrap_or(without_gz);
+    let without_gz = match Path::new(&*file_name).file_stem() {
+        Some(stem) if Format::of_name(path) != Format::Plain => stem.to_string_lossy(),
+        _ => file_name.clone(),
+    };
+    let without_chain = without_gz.strip_suffix(".chain").unwrap_or(&without_gz);
     if without_chain.is_empty() {
         "input".to_owned()
     } else {

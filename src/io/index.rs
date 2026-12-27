@@ -3,18 +3,9 @@
 
 use std::path::Path;
 
-use crate::io::storage::{SharedBytes, is_gz_path};
+use crate::io::storage::{SharedBytes, default_threads};
 use crate::model::error::ChainError;
 use crate::parser::locate_chain_ranges;
-
-#[cfg(all(feature = "index", not(feature = "gzip")))]
-use crate::io::storage::gzip_feature_error;
-
-#[cfg(feature = "gzip")]
-use flate2::read::MultiGzDecoder;
-
-#[cfg(feature = "mmap")]
-use memmap2::MmapOptions;
 
 /// Byte span of a single chain within the source buffer.
 ///
@@ -73,12 +64,12 @@ pub struct ChainIndex {
 impl ChainIndex {
     /// Build an index from a path. Uses mmap when available, otherwise owns the buffer.
     ///
-    /// Automatically detects gzip files and decompresses them when the gzip feature
-    /// is enabled. Prefers memory mapping for performance when available.
+    /// Compressed files are known by their first bytes and unpacked when the `gzip` or
+    /// `zstd` feature is enabled. Prefers memory mapping for performance when available.
     ///
     /// # Arguments
     ///
-    /// * `path` - Path to the chain file (plain text or gzip compressed)
+    /// * `path` - Path to the chain file (plain text, gzip, BGZF or zstd)
     ///
     /// # Output
     ///
@@ -100,37 +91,8 @@ impl ChainIndex {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn from_path<P: AsRef<Path>>(path: P) -> Result<Self, ChainError> {
-        let path = path.as_ref();
-        if is_gz_path(path) {
-            #[cfg(feature = "gzip")]
-            {
-                let file = std::fs::File::open(path)?;
-                let mut decoder = MultiGzDecoder::new(file);
-                let mut buffer = Vec::new();
-                use std::io::Read;
-                decoder.read_to_end(&mut buffer)?;
-                return ChainIndex::from_owned(buffer);
-            }
-            #[cfg(not(feature = "gzip"))]
-            {
-                return Err(gzip_feature_error());
-            }
-        }
-
-        #[cfg(feature = "mmap")]
-        {
-            let file = std::fs::File::open(path)?;
-            let mmap = unsafe { MmapOptions::new().map(&file)? };
-            ChainIndex::from_bytes(SharedBytes::from_mmap(mmap))
-        }
-
-        #[cfg(not(feature = "mmap"))]
-        {
-            use std::io::Read;
-            let mut buffer = Vec::new();
-            std::fs::File::open(path)?.read_to_end(&mut buffer)?;
-            ChainIndex::from_owned(buffer)
-        }
+        let (_, bytes) = SharedBytes::from_path(path, default_threads())?;
+        ChainIndex::from_bytes(bytes)
     }
 
     /// Build an index from owned bytes.

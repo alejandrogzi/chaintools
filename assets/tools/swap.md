@@ -28,7 +28,7 @@
 
 # chaintools swap
 
-Swaps the target and query sides of every chain, so the same alignment is described in the opposite direction.
+Swaps the reference and query sides of every chain, so the same alignment is described in the opposite direction.
 
 ## Usage
 
@@ -36,10 +36,13 @@ Swaps the target and query sides of every chain, so the same alignment is descri
 chaintools swap \
   [--chain input.chain] \
   [--out-chain output.chain] \
-  [--gzip]
+  [--gzip | --compress none|gzip|zstd] \
+  [--compress-level N]
 ```
 
 If `--chain` is omitted, input is read from standard input. If `--out-chain` is omitted, output is written to standard output.
+
+The name of the output decides about compression: `.gz` and `.bgz` are written as BGZF, `.zst` as zstd. `--compress` overrides it; see [compressed files](../usage/usage.md#compressed-files).
 
 ```bash
 cat input.chain | chaintools swap > swapped.chain
@@ -47,25 +50,25 @@ cat input.chain | chaintools swap > swapped.chain
 
 ## Behavior
 
-- The old query becomes the new target, always on `+`; the old target becomes the new query and keeps the original query strand.
-- For a `+` query, block order is preserved and each block's `dt`/`dq` are exchanged.
+- The old query becomes the new reference, always on `+`; the old reference becomes the new query and keeps the original query strand.
+- For a `+` query, block order is preserved and each block's `dr`/`dq` are exchanged.
 - For a `-` query, both new header intervals are derived from the chromosome sizes and block order is reversed. Because gaps sit *between* blocks, the gap following a reversed block is the one recorded on its successor in the reversed list.
 - Score and chain ID are preserved.
 - Output order matches input order; nothing is sorted implicitly. Pipe into `chaintools sort` if you need sorted output.
 - `#` metadata lines are preserved in stream order.
-- Chains are streamed one at a time, so memory does not grow with input size.
+- Chains are streamed in parts of about 1 MB, or of one chain if that is longer, so memory does not grow with the number of chains.
 
 ## Validation
 
 A chain is rejected, rather than silently mistranslated, when:
 
-- its target strand is not `+`;
-- its block sizes and inner gaps do not sum to the target span;
+- its reference strand is not `+`;
+- its block sizes and inner gaps do not sum to the reference span;
 - its block sizes and inner gaps do not sum to the query span;
 - a header coordinate exceeds its declared sequence size.
 
 ## Differences from UCSC `chainSwap`
 
 - Uses descriptive named arguments instead of positional UCSC arguments.
-- Supports stdin/stdout and optional gzip-compressed output.
+- Supports stdin/stdout and optional BGZF or zstd output.
 - Validates block/span consistency instead of assuming it.
