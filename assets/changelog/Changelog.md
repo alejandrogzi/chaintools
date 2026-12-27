@@ -143,9 +143,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
-Medians of five runs on a 16-core desktop, which was busy with other work, for a
-chain file of 237 MB (2.0 M chains, hg38 chr1 against mm39). 0.0.15 ran with
-`--threads 8`; 0.0.14 takes all 16 where it is parallel:
+Medians of five runs on a desktop with 8 cores and 16 threads, which was busy with
+other work, for a chain file of 237 MB (2.0 M chains, hg38 chr1 against mm39).
+0.0.15 ran with `--threads 8`; 0.0.14 takes all 16 where it is parallel:
 
 | command | text, 0.0.14 | text | `--gzip`, 0.0.14 | gzip (BGZF) | zstd |
 |---|---|---|---|---|---|
