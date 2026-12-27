@@ -145,7 +145,7 @@ impl NetLayerReader {
     }
 
     /// See [`TableReader::segments`]. With [`KENT_MAX_GAP`] and whole sequences as
-    /// places these are the alignments of `netToAxt | axtSort`.
+    /// places these are the alignments of `netToAxt | axtSort`, if no chain ends in a gap.
     ///
     /// [`KENT_MAX_GAP`]: crate::seq::align::KENT_MAX_GAP
     #[cfg(feature = "sequence")]

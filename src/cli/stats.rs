@@ -139,6 +139,8 @@ impl ChainStats {
         let aligned_bp = chain.blocks.iter().map(|block| u64::from(block.size)).sum();
         let reference_span = u64::from(chain.reference_end - chain.reference_start);
         let query_span = u64::from(chain.query_end - chain.query_start);
+        // A last block of 0 bases ends a gap, but aligns nothing.
+        let blocks = chain.blocks.iter().filter(|block| block.size > 0).count() as u64;
         let mut reference_gap_bp = 0u64;
         let mut query_gap_bp = 0u64;
         let mut largest_gap = 0u64;
@@ -164,7 +166,7 @@ impl ChainStats {
         }
 
         self.chains += 1;
-        self.blocks += chain.blocks.len() as u64;
+        self.blocks += blocks;
         self.aligned_pair_bp += aligned_bp;
         self.reference_span_bp += reference_span;
         self.query_span_bp += query_span;
@@ -173,7 +175,7 @@ impl ChainStats {
         self.score_sum += i128::from(chain.score);
         self.largest_chain_aligned_bp = self.largest_chain_aligned_bp.max(aligned_bp);
         self.chain_aligned_bps.push(aligned_bp);
-        self.chain_block_counts.push(chain.blocks.len() as u64);
+        self.chain_block_counts.push(blocks);
 
         match chain.query_strand {
             Strand::Plus => {
@@ -196,7 +198,7 @@ impl ChainStats {
                 aligned_bp,
                 reference_span,
                 query_span,
-                blocks: chain.blocks.len() as u64,
+                blocks,
                 reference_gap_bp,
                 query_gap_bp,
                 largest_gap,
@@ -299,7 +301,7 @@ pub(crate) fn validate_chain(chain: &OwnedChain, offset: usize) -> Result<(), Cl
     if chain.reference_end > chain.reference_size || chain.query_end > chain.query_size {
         return Err(format_error(offset, "chain span exceeds its sequence size"));
     }
-    if chain.blocks.iter().any(|block| block.size == 0) {
+    if super::has_empty_block(&chain.blocks) {
         return Err(format_error(
             offset,
             "chain contains an empty alignment block",

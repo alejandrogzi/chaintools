@@ -284,6 +284,10 @@ fn canonicalize<R: BufRead>(
                     })?
                 }
             };
+            // Only the last block can have no base.
+            if size == 0 {
+                break;
+            }
             segments.push(Segment {
                 key: MappingKey {
                     reference,

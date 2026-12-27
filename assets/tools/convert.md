@@ -90,7 +90,7 @@ These options change it:
 | `--region`, `--bed` | Only these places of the reference. Chains are cut at their ends. On a sequence without chains there is nothing, and one that the reference does not have is an error, as in [query](query.md#sequences-without-chains) |
 | `--strict-regions` | Fail if no chain is on the sequence of a place |
 
-With `--kent-compat` the output is that of `netToAxt | axtSort | axtToMaf`, byte for byte, if the chains are those that `netools subset --split-on-insert` (or `netChainSubset -splitOnInsert`) cut to a net. This is the input of `multiz` and `roast`:
+With `--kent-compat` the output is that of `netToAxt | axtSort | axtToMaf`, byte for byte, if the chains are those that `netools subset --split-on-insert` (or `netChainSubset -splitOnInsert`) cut to a net. From the [net layer](#the-net-layer) this is so if no chain ends in a gap, see below. This is the input of `multiz` and `roast`:
 
 ```bash
 chaintools convert --to maf --kent-compat -c net.chain -r hg38.2bit -q mm39.2bit \

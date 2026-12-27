@@ -351,6 +351,13 @@ pub(crate) fn ensure_inputs_exist(
     Ok(())
 }
 
+/// Whether a block before the last one has no base. The last one can have none: then the
+/// chain ends in a gap, as a part does that `netools subset --split-on-rbest` cut in one.
+pub(crate) fn has_empty_block(blocks: &[chaintools::Block]) -> bool {
+    let others = blocks.split_last().map_or(blocks, |(_, others)| others);
+    others.iter().any(|block| block.size == 0)
+}
+
 /// Checks that a chain's block list accounts for exactly both header spans.
 ///
 /// `sum(sizes) + sum(inner reference gaps)` must equal the reference span, and the

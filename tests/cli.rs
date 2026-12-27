@@ -99,6 +99,69 @@ fn outputs_are_what_their_names_say_and_inputs_what_they_are() {
     }
 }
 
+/// `netools subset --split-on-rbest` ends a part in the gap in which it cut, with a last
+/// block of 0 bases. The gap counts there, the block does not.
+#[test]
+fn a_chain_can_end_in_a_gap_for_stats_coverage_and_compare() {
+    let dir = Dir::new("end-gap");
+    let write = |name: &str, first: &str| {
+        let second = "chain 50 r 200 + 60 110 q 200 - 50 100 2\n50\n\n";
+        fs::write(dir.0.join(name), format!("{first}\n\n{second}")).unwrap();
+    };
+    write(
+        "gap",
+        "chain 40 r 200 + 10 60 q 200 - 10 50 1\n40\t10\t0\n0",
+    );
+    write("base", "chain 40 r 200 + 10 50 q 200 - 10 50 1\n40");
+    let exon = |name, start, size| {
+        let end = start + size;
+        format!("{name}\t{start}\t{end}\tx\t0\t+\t{start}\t{end}\t0,0,0\t1\t{size},\t0,\n")
+    };
+    let bed = exon("r", 45, 20) + &exon("q", 145, 10);
+    fs::write(dir.0.join("in.bed"), bed).unwrap();
+    let text = |args: &str| String::from_utf8(dir.done(args, None)).unwrap();
+
+    let stats = text("stats -c gap");
+    for line in [
+        "blocks\t2",
+        "aligned_pair_bp\t90",
+        "reference_span_bp\t100",
+        "median_blocks_per_chain\t1.0",
+        "reference_gap_bp\t10",
+        "query_gap_bp\t0",
+    ] {
+        assert!(stats.lines().any(|found| found == line), "{line}: {stats}");
+    }
+    let coverage = "coverage --intervals in.bed --feature exon --chains";
+    for side in ["reference", "query"] {
+        let of = |name: &str| text(&format!("{coverage} {name} --side {side}"));
+        assert_eq!(of("gap"), of("base"));
+    }
+    // All but the gaps are the same.
+    let compare = |pair: &str| text(&format!("compare {pair}"));
+    let (found, wanted) = (compare("-a gap -b base"), compare("-a base -b base"));
+    let no_gaps = |text: &str| text.split("\nGAPS").next().unwrap().to_owned();
+    assert!(wanted.contains("\nshared_pair_bp\t90\n"), "{wanted}");
+    assert_eq!(no_gaps(&found), no_gaps(&wanted));
+
+    // An empty block at another place is an error still.
+    for blocks in [
+        "0\t10\t0\n40",
+        "20\t10\t0\n0\t0\t0\n20",
+        "20\t10\t0\n0\t0\t0\n20\t0\t0\n0",
+    ] {
+        write(
+            "bad",
+            &format!("chain 40 r 200 + 10 60 q 200 - 10 50 1\n{blocks}"),
+        );
+        let coverage = format!("{coverage} bad --side query");
+        for args in ["stats -c bad", &coverage, "compare -a bad -b bad"] {
+            let error = dir.error(args, None);
+            assert!(error.contains("empty alignment block"), "{args}: {error}");
+        }
+    }
+}
+
 #[test]
 fn several_outputs_errors_and_contradictions() {
     let dir = Dir::new("several");

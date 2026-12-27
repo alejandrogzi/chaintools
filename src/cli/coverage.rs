@@ -529,7 +529,7 @@ fn validate_chain(chain: &Chain) -> Result<(), CliError> {
     if chain.reference_end > chain.reference_size || chain.query_end > chain.query_size {
         return Err(chain_error(chain, "chain span exceeds its sequence size"));
     }
-    if chain.blocks.as_slice().iter().any(|block| block.size == 0) {
+    if super::has_empty_block(chain.blocks.as_slice()) {
         return Err(chain_error(
             chain,
             "chain contains an empty alignment block",
